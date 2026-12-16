@@ -1,23 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg width="200" height="200" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+<!-- VOID logo mark — Autonomous Intelligence desktop companion.
+     Visual identity: near-black vessel, dark-crimson (#CC1100) accents,
+     futuristic minimalism. Scalable from 32x32 tray icon to 512x512. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 113 113" width="113" height="113">
   <defs>
-    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#8b0000"/>
-      <stop offset="50%" stop-color="#cc1100"/>
-      <stop offset="100%" stop-color="#8b0000"/>
-    </linearGradient>
-    <radialGradient id="centerGrad" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#1a0a0a"/>
-      <stop offset="100%" stop-color="#0a0303"/>
+    <!-- Subtle inner crimson glow around the void slit -->
+    <radialGradient id="voidGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#CC1100" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#CC1100" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#CC1100" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <!-- Outer dark ring -->
-  <circle cx="100" cy="100" r="98" fill="none" stroke="url(#ringGrad)" stroke-width="4" stroke-opacity="0.8"/>
-  <!-- Inner dark background -->
-  <circle cx="100" cy="100" r="94" fill="url(#centerGrad)"/>
-  <!-- VOID text -->
-  <text x="100" y="115" font-family="Segoe UI, system-ui, sans-serif" font-size="48" font-weight="700"
-        fill="#cc1100" text-anchor="middle" letter-spacing="2">VOID</text>
-  <!-- Subtle accent line -->
-  <line x1="60" y1="130" x2="140" y2="130" stroke="#8b0000" stroke-width="1.5" stroke-opacity="0.6"/>
+
+  <!-- Vessel: matte black circle with crimson rim -->
+  <circle cx="56.5" cy="56.5" r="50" fill="#0A0303" stroke="#CC1100" stroke-width="2"/>
+
+  <!-- Inner depth ring -->
+  <circle cx="56.5" cy="56.5" r="36" fill="none" stroke="#1A0505" stroke-width="1"/>
+
+  <!-- The Void: narrow vertical slit (singularity / portal) -->
+  <ellipse cx="56.5" cy="56.5" rx="6" ry="18" fill="#050000" stroke="#CC1100" stroke-width="1"/>
+
+  <!-- Glow behind the slit -->
+  <ellipse cx="56.5" cy="56.5" rx="10" ry="24" fill="url(#voidGlow)"/>
 </svg>
