@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "void-desktop"
+version = "0.1.0"
+description = "VOID — Autonomous Desktop Intelligence: backend service and floating Windows companion"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+voice = [
+    "faster-whisper>=1.0",
+    "sounddevice>=0.4",
+]
+dev = [
+    "httpx>=0.27",
+    "psutil>=5.9",
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+void-backend = "void_backend.main:main"
+void-companion = "void_companion.app:main"
+
+[tool.setuptools]
+package-dir = { void_backend = "backend/void_backend", void_companion = "desktop/void_companion" }
+
+[tool.setuptools.packages.find]
+where = ["backend", "desktop"]
+
+[tool.setuptools.package-data]
+void_companion = ["assets/*.svg", "assets/*.png"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["backend", "desktop"]
+addopts = "-q"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
+
+[tool.ruff.format]
+quote-style = "double"

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="200" height="200" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b0000"/>
+      <stop offset="50%" stop-color="#cc1100"/>
+      <stop offset="100%" stop-color="#8b0000"/>
+    </linearGradient>
+    <radialGradient id="centerGrad" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1a0a0a"/>
+      <stop offset="100%" stop-color="#0a0303"/>
+    </radialGradient>
+  </defs>
+  <!-- Outer dark ring -->
+  <circle cx="100" cy="100" r="98" fill="none" stroke="url(#ringGrad)" stroke-width="4" stroke-opacity="0.8"/>
+  <!-- Inner dark background -->
+  <circle cx="100" cy="100" r="94" fill="url(#centerGrad)"/>
+  <!-- VOID text -->
+  <text x="100" y="115" font-family="Segoe UI, system-ui, sans-serif" font-size="48" font-weight="700"
+        fill="#cc1100" text-anchor="middle" letter-spacing="2">VOID</text>
+  <!-- Subtle accent line -->
+  <line x1="60" y1="130" x2="140" y2="130" stroke="#8b0000" stroke-width="1.5" stroke-opacity="0.6"/>
+</svg>
