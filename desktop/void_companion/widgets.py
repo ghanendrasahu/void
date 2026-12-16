@@ -156,6 +156,22 @@ class VoidIcon(QWidget):
         except Exception:
             pass
 
+        # Official VOID logo PNG (user-provided asset)
+        try:
+            official = Path(__file__).parent / "assets" / "void_logo_official.png"
+            if official.is_file():
+                pix = QPixmap(str(official))
+                if not pix.isNull():
+                    self._logo_pixmap = pix.scaled(
+                        size,
+                        size,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    return
+        except Exception:
+            pass
+
         # Last-resort procedural logo
         self._logo_pixmap = self._create_fallback_logo(size)
 
