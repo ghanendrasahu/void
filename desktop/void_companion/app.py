@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
 import sys
+import threading
+import wave
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPixmap
@@ -41,6 +46,10 @@ class CompanionApp(QObject):
         self._visible = True
         self._last_status: dict | None = None
 
+        # Background asyncio event loop for VoidApiClient calls (single long-lived loop)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+
         # Timers
         self._status_timer = QTimer(self)
         self._status_timer.setInterval(1000)
@@ -66,6 +75,9 @@ class CompanionApp(QObject):
         self._icon.move(pos.get("x", 50), pos.get("y", 50))
         self._icon.show()
 
+        # Start background asyncio loop for API calls
+        self._start_background_loop()
+
         # Start polling
         self._try_connect()
         self._status_timer.start()
@@ -76,10 +88,8 @@ class CompanionApp(QObject):
         self._reconnect_timer.stop()
         if self._completion_timer:
             self._completion_timer.stop()
-        if self._api:
-            import asyncio
-
-            asyncio.run_coroutine_threadsafe(self._api.close(), asyncio.new_event_loop())
+        if self._api and self._loop and self._loop.is_running():
+            self.run_async(self._api.close())
         if self._icon:
             self._icon.close()
         if self._panel:
@@ -88,6 +98,35 @@ class CompanionApp(QObject):
             self._dashboard.close()
         if self._tray:
             self._tray.hide()
+
+        # Stop background asyncio loop
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._loop_thread and self._loop_thread.is_alive():
+            self._loop_thread.join(timeout=3.0)
+
+    def _start_background_loop(self) -> None:
+        """Start a single long-lived asyncio event loop on a background thread."""
+
+        def _run():
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            self._loop.run_forever()
+
+        self._loop_thread = threading.Thread(target=_run, name="void-api-loop", daemon=True)
+        self._loop_thread.start()
+
+        # Wait until the loop is running
+        for _ in range(100):
+            if self._loop is not None and self._loop.is_running():
+                break
+            threading.Event().wait(0.01)
+
+    def run_async(self, coro) -> asyncio.Future:
+        """Schedule a coroutine on the background event loop and return its future."""
+        if self._loop is None or not self._loop.is_running():
+            raise RuntimeError("Background event loop is not running")
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     # ---------------------------------------------------------------- creation
     def _create_icon(self) -> None:
@@ -111,6 +150,8 @@ class CompanionApp(QObject):
         # Build menu
         self._tray_menu.add_action("Open VOID", self._show_dashboard)
         self._tray_menu.add_action("Quick Command", self._show_panel)
+        self._tray_menu.add_action("Voice Command", self._on_voice_request)
+        self._tray_menu.add_action("Check Agent Status", self._check_agent_status)
         self._tray_menu.addSeparator()
         self._tray_menu.add_action("Show Companion", self._show_companion)
         self._tray_menu.add_action("Hide Companion", self._hide_companion)
@@ -165,8 +206,6 @@ class CompanionApp(QObject):
 
     # ---------------------------------------------------------------- api polling
     def _try_connect(self) -> None:
-        import asyncio
-
         async def _check():
             try:
                 await self._api.health()
@@ -175,11 +214,9 @@ class CompanionApp(QObject):
             except Exception:
                 pass
 
-        asyncio.run_coroutine_threadsafe(_check(), asyncio.new_event_loop())
+        self.run_async(_check())
 
     def _poll_status(self) -> None:
-        import asyncio
-
         async def _fetch():
             try:
                 status = await self._api.get_status()
@@ -188,7 +225,7 @@ class CompanionApp(QObject):
                 if not self._reconnect_timer.isActive():
                     self._reconnect_timer.start()
 
-        asyncio.run_coroutine_threadsafe(_fetch(), asyncio.new_event_loop())
+        self.run_async(_fetch())
 
     # ---------------------------------------------------------------- icon handlers
     def _on_icon_click(self) -> None:
@@ -217,19 +254,60 @@ class CompanionApp(QObject):
 
     # ---------------------------------------------------------------- panel handlers
     def _on_panel_command(self, text: str) -> None:
-        import asyncio
-
         async def _send():
             try:
                 await self._api.send_command(text)
             except Exception as exc:
                 print(f"Command failed: {exc}")
 
-        asyncio.run_coroutine_threadsafe(_send(), asyncio.new_event_loop())
+        self.run_async(_send())
 
     def _on_voice_request(self) -> None:
-        # TODO: implement microphone capture and send to /api/v1/voice/transcribe
-        print("Voice request - not yet implemented")
+        """Capture microphone audio and transcribe it via the backend voice API."""
+
+        async def _voice_flow():
+            try:
+                await self._api.set_listening(True)
+                if self._icon:
+                    self._icon.set_state(AgentState.LISTENING)
+                audio_bytes = self._record_audio()
+                result = await self._api.transcribe(audio_bytes)
+                text = result.get("text", "").strip()
+                if text:
+                    await self._api.send_command(text, source="voice")
+            except Exception as exc:
+                print(f"Voice request failed: {exc}")
+            finally:
+                with contextlib.suppress(Exception):
+                    await self._api.set_listening(False)
+                if self._icon:
+                    self._icon.set_state(AgentState.IDLE)
+
+        self.run_async(_voice_flow())
+
+    def _record_audio(self, duration_seconds: float = 5.0, sample_rate: int = 16000) -> bytes:
+        """Record mono WAV audio from the default microphone."""
+        try:
+            import sounddevice as sd
+        except ImportError:
+            print("sounddevice not available; voice capture disabled")
+            return b""
+
+        recording = sd.rec(
+            int(duration_seconds * sample_rate),
+            samplerate=sample_rate,
+            channels=1,
+            dtype="int16",
+        )
+        sd.wait()
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(recording.tobytes())
+        return buffer.getvalue()
 
     # ---------------------------------------------------------------- tray handlers
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -250,6 +328,18 @@ class CompanionApp(QObject):
         if self._panel and self._icon:
             self._panel.show_at(self._icon.mapToGlobal(self._icon.rect().center()))
 
+    def _check_agent_status(self) -> None:
+        """Fetch and log the current agent status from the backend."""
+
+        async def _fetch():
+            try:
+                status = await self._api.get_status()
+                print(f"Agent status: {status.get('state')} — {status.get('current_task') or 'idle'}")
+            except Exception as exc:
+                print(f"Could not check agent status: {exc}")
+
+        self.run_async(_fetch())
+
     def _show_dashboard(self) -> None:
         if not self._dashboard:
             self._dashboard = DashboardWindow(self._settings, self._api)
@@ -266,14 +356,10 @@ class CompanionApp(QObject):
         dlg.exec()
 
     def _pause_agent(self) -> None:
-        import asyncio
-
-        asyncio.run_coroutine_threadsafe(self._api.pause_agent(), asyncio.new_event_loop())
+        self.run_async(self._api.pause_agent())
 
     def _resume_agent(self) -> None:
-        import asyncio
-
-        asyncio.run_coroutine_threadsafe(self._api.resume_agent(), asyncio.new_event_loop())
+        self.run_async(self._api.resume_agent())
 
     def _exit_application(self) -> None:
         QCoreApplication.instance().quit()
@@ -297,9 +383,7 @@ class CompanionApp(QObject):
                     self._completion_timer.stop()
                 self._completion_timer = QTimer(self._icon)
                 self._completion_timer.setSingleShot(True)
-                self._completion_timer.setInterval(
-                    int(self._settings.get("completion_display_seconds", 2) * 1000)
-                )
+                self._completion_timer.setInterval(int(self._settings.completion_display_seconds * 1000))
                 self._completion_timer.timeout.connect(lambda: self._icon.set_state(AgentState.IDLE))
                 self._completion_timer.start()
 

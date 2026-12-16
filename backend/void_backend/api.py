@@ -12,8 +12,10 @@ from datetime import UTC, datetime
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from .config import BackendSettings
+from .intelligence.router import TaskComplexity
 from .models import (
     AgentState,
     CommandCreate,
@@ -26,6 +28,25 @@ from .models import (
 )
 from .runtime import AgentRuntime
 from .storage import Storage
+
+
+class ChatRequest(BaseModel):
+    messages: list[dict]
+    model: str | None = None
+    temperature: float = 0.7
+    max_tokens: int | None = None
+    requires_vision: bool = False
+    requires_tools: bool = False
+    complexity: str = "moderate"
+
+
+class ChatResponse(BaseModel):
+    content: str
+    model: str
+    provider: str
+    finish_reason: str = "stop"
+    usage: dict | None = None
+
 
 logger = logging.getLogger("void.backend")
 
@@ -126,6 +147,40 @@ async def list_tasks(limit: int = 20) -> list[TaskOut]:
     rt = get_runtime()
     tasks = rt.storage.list_tasks(limit)
     return [TaskOut(**t) for t in tasks]
+
+
+# ------------------------------------------------------------------------ AI chat/completion
+@app.post("/api/v1/chat", response_model=ChatResponse)
+async def chat_completion(request: ChatRequest) -> ChatResponse:
+    rt = get_runtime()
+    if not rt._model_router or not rt._router_loop:
+        raise HTTPException(status_code=503, detail="Model router not initialized")
+
+    try:
+        complexity = TaskComplexity(request.complexity)
+    except ValueError:
+        complexity = TaskComplexity.MODERATE
+
+    future = asyncio.run_coroutine_threadsafe(
+        rt._model_router.chat_completion(
+            messages=request.messages,
+            requires_vision=request.requires_vision,
+            requires_tools=request.requires_tools,
+            complexity=complexity,
+            preferred_model=request.model,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+        ),
+        rt._router_loop,
+    )
+    response = future.result(timeout=60)
+    return ChatResponse(
+        content=response.content,
+        model=response.model,
+        provider=response.provider,
+        finish_reason=response.finish_reason,
+        usage=response.usage,
+    )
 
 
 # ------------------------------------------------------------------------ voice

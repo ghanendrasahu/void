@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -70,6 +71,14 @@ class VoidIcon(QWidget):
         self._ring_angle = 0
         self._scan_offset = 0
         self._progress = 0.0
+
+        # Single/double click handling: a single click is confirmed only if no
+        # second click arrives within the debounce window.
+        self._click_timer: QTimer | None = None
+        self._click_debounce_ms = 250
+
+        # Tooltip
+        self.setToolTip("VOID — Autonomous Intelligence")
 
         # Window flags: frameless, transparent, always on top, tool window
         self.setWindowFlags(
@@ -393,11 +402,23 @@ class VoidIcon(QWidget):
     # ---------------------------------------------------------------- mouse
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            # Start a debounce timer to confirm a single click unless a
+            # second click (double click) arrives first.
+            if self._click_timer is None:
+                self._click_timer = QTimer(self)
+                self._click_timer.setSingleShot(True)
+                self._click_timer.timeout.connect(self._emit_single_click)
+            self._click_timer.start(self._click_debounce_ms)
             self._drag_start = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
             self.right_clicked.emit(event.globalPosition().toPoint())
             event.accept()
+
+    def _emit_single_click(self) -> None:
+        """Emit clicked once the double-click debounce window has passed."""
+        self._click_timer = None
+        self.clicked.emit()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if event.buttons() & Qt.MouseButton.LeftButton and self._drag_start is not None:
@@ -415,15 +436,21 @@ class VoidIcon(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            # Cancel the pending single click and emit double click instead
+            if self._click_timer is not None:
+                self._click_timer.stop()
+                self._click_timer = None
             self.double_clicked.emit()
             event.accept()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         if self._settings.show_tooltip:
-            QApplication.instance().setOverrideCursor(Qt.CursorShape.PointingHandCursor)
+            QToolTip.showText(event.globalPosition().toPoint(), "VOID — Autonomous Intelligence", self)
+        QApplication.instance().setOverrideCursor(Qt.CursorShape.PointingHandCursor)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        QToolTip.hideText()
         QApplication.instance().restoreOverrideCursor()
         super().leaveEvent(event)
 
@@ -742,10 +769,16 @@ class DashboardWindow(QDialog):
         text = self._dash_input.text().strip()
         if text and text != "Type a command…":
             self._dash_input.clear()
-            # Fire and forget via API
-            import asyncio
+            # Fire and forget via API (run on a dedicated thread since this widget
+            # runs on the main Qt thread with no running asyncio loop)
+            import threading
 
-            asyncio.create_task(self._api.send_command(text))
+            def _send():
+                import asyncio
+
+                asyncio.run(self._api.send_command(text))
+
+            threading.Thread(target=_send, daemon=True).start()
 
     def update_status(self, data: dict) -> None:
         state = data.get("state", "idle")

@@ -30,6 +30,7 @@ class CompanionSettings:
     show_tooltip: bool = True
     auto_start: bool = False
     theme: str = "dark"
+    completion_display_seconds: float = 2.0
     # Reserved for future logo asset
     logo_path: str = ""
 
@@ -60,6 +61,7 @@ class CompanionSettings:
             "show_tooltip": self.show_tooltip,
             "auto_start": self.auto_start,
             "theme": self.theme,
+            "completion_display_seconds": self.completion_display_seconds,
             "logo_path": self.logo_path,
         }
         with path.open("w", encoding="utf-8") as f:

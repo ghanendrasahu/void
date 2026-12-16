@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from .config import BackendSettings
 from .executor import TaskExecutor
+from .intelligence.router import ModelRouter, TaskComplexity, create_router
 from .models import AgentState, TaskOut, TaskStatus, VoiceStatusOut
 from .storage import Storage
 
@@ -59,6 +60,9 @@ class AgentRuntime:
     _worker_thread: threading.Thread | None = field(default=None, init=False)
     _stop_worker: threading.Event = field(default_factory=threading.Event)
     _bus: EventBus = field(default_factory=EventBus)
+    _model_router: ModelRouter | None = field(default=None, init=False)
+    _router_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
+    _router_thread: threading.Thread | None = field(default=None, init=False)
 
     # -------------------------------------------------------------------- init
     def start(self) -> None:
@@ -68,12 +72,36 @@ class AgentRuntime:
         self._worker_thread = threading.Thread(target=self._worker_loop, name="void-worker", daemon=True)
         self._worker_thread.start()
 
+        # Initialize model router in background thread
+        def init_router():
+            self._router_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._router_loop)
+            self._model_router = create_router(self.settings)
+            self._router_loop.run_forever()
+
+        self._router_thread = threading.Thread(target=init_router, name="void-router", daemon=True)
+        self._router_thread.start()
+
+        # Wait for router to be ready
+        import time
+
+        for _ in range(50):
+            if self._model_router is not None:
+                break
+            time.sleep(0.05)
+
     def stop(self, timeout: float = 3.0) -> None:
         """Stop the background worker gracefully."""
         self._stop_worker.set()
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=timeout)
         self._worker_thread = None
+
+        # Stop router
+        if self._router_loop:
+            self._router_loop.call_soon_threadsafe(self._router_loop.stop)
+        if self._router_thread and self._router_thread.is_alive():
+            self._router_thread.join(timeout=timeout)
 
     # ------------------------------------------------------------------ events
     def subscribe(self, callback: Callable[[], None]) -> Callable[[], None]:
@@ -210,7 +238,23 @@ class AgentRuntime:
             try:
                 self.state = AgentState.EXECUTING
                 self._emit()
-                result = self.executor.execute(task["text"])
+
+                # Determine if task needs AI reasoning
+                if self._model_router and self._requires_ai_reasoning(task["text"]):
+                    self.state = AgentState.THINKING
+                    self._emit()
+                    ai_result = self._run_ai_reasoning(task["text"])
+                    if ai_result.get("action") == "execute":
+                        result = self.executor.execute(ai_result["command"])
+                    else:
+                        result = type(
+                            "ExecutionResult",
+                            (),
+                            {"ok": True, "summary": ai_result.get("response", "AI response completed")},
+                        )()
+                else:
+                    result = self.executor.execute(task["text"])
+
                 finished_at = time.time()
                 if result.ok:
                     self.storage.update_task(
@@ -250,3 +294,88 @@ class AgentRuntime:
                 self.state = AgentState.IDLE
             self.current_task_id = None
             self._emit()
+
+    def _requires_ai_reasoning(self, text: str) -> bool:
+        """Check if task requires AI reasoning vs simple execution."""
+        text_lower = text.lower()
+        # Simple commands that the executor handles directly
+        simple_patterns = [
+            "open ",
+            "launch ",
+            "start ",
+            "search for ",
+            "google ",
+            "notepad",
+            "calculator",
+            "calc",
+            "explorer",
+            "paint",
+            "task manager",
+        ]
+        for pattern in simple_patterns:
+            if pattern in text_lower:
+                return False
+        # Complex tasks need AI
+        complex_patterns = [
+            "analyze",
+            "plan",
+            "create ",
+            "build ",
+            "write ",
+            "code ",
+            "debug",
+            "fix",
+            "organize",
+            "research",
+            "summarize",
+            "step by step",
+            "multiple",
+            "workflow",
+        ]
+        for pattern in complex_patterns:
+            if pattern in text_lower:
+                return True
+        # Default: if executor would fail, use AI
+        return True
+
+    def _run_ai_reasoning(self, text: str) -> dict:
+        """Run AI reasoning for complex task."""
+        if not self._model_router or not self._router_loop:
+            return {"action": "execute", "command": text}
+
+        # Simple prompt for reasoning model
+        prompt = f"""You are VOID, an autonomous desktop agent. The user wants: {text}
+
+Decide whether to:
+1. Execute a direct command (return {{"action": "execute", "command": "..."}})
+2. Respond with information (return {{"action": "respond", "response": "..."}})
+3. Ask for clarification (return {{"action": "clarify", "question": "..."}})
+
+Available direct commands: open apps, search web, basic file ops.
+For complex tasks, break into steps and return first step as execute.
+
+Respond with JSON only."""
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._model_router.chat_completion(
+                    messages=[
+                        {"role": "system", "content": "You are VOID, an autonomous desktop AI agent."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    requires_tools=False,
+                    complexity=TaskComplexity.MODERATE,
+                    temperature=0.3,
+                    max_tokens=512,
+                ),
+                self._router_loop,
+            )
+            response = future.result(timeout=30)
+            import json
+
+            try:
+                return json.loads(response.content)
+            except json.JSONDecodeError:
+                return {"action": "execute", "command": text}
+        except Exception:
+            return {"action": "execute", "command": text}
