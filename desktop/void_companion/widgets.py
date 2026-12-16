@@ -289,8 +289,20 @@ class VoidIcon(QWidget):
             base = QColor("#000000")
         painter.fillPath(path, base)
 
-        # Draw logo
+        # Draw logo backdrop (dark crimson circle for contrast)
         if self._logo_pixmap:
+            backdrop_size = min(inner.width(), inner.height()) - 6
+            backdrop_rect = QRectF(
+                inner.center().x() - backdrop_size / 2,
+                inner.center().y() - backdrop_size / 2,
+                backdrop_size,
+                backdrop_size,
+            )
+            painter.setBrush(QBrush(QColor("#1a0505")))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(backdrop_rect)
+
+            # Draw logo
             logo_rect = inner
             logo_size = min(inner.width(), inner.height()) - 10
             logo_rect = QRect(
