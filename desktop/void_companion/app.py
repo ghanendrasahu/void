@@ -167,12 +167,6 @@ class CompanionApp(QObject):
         size = 32
         pix = QPixmap(size, size)
         pix.fill(Qt.GlobalColor.transparent)
-        painter = QPixmap.Painter(pix)  # type: ignore
-        painter.setRenderHint(QPixmap.Painter.RenderHint.Antialiasing)  # type: ignore
-        painter.end()
-        # Fallback: draw a simple VOID mark
-        pix = QPixmap(size, size)
-        pix.fill(Qt.GlobalColor.transparent)
         from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 
         painter = QPainter(pix)
