@@ -429,15 +429,7 @@ class VoidIcon(QWidget):
         elif self._state == AgentState.PAUSED:
             self._paint_paused(painter, inner)
 
-        # Subtle border
-        border_color = theme.ACCENT
-        if self._state == AgentState.AWAITING_APPROVAL:
-            border_color = theme.WARNING
-        pen = QPen(QColor(border_color), 1.5)
-        pen.setCosmetic(True)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
+        # No border — clean floating mark with optional outer glow only.
 
     def _paint_outer_glow(self, painter: QPainter, rect: QRect) -> None:
         """Soft glow ring around the mark — like a subtle blur glow.
