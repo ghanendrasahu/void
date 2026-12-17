@@ -178,3 +178,44 @@ class TestTaskEngine:
         assert status["queue_length"] >= 1
         assert status["awaiting_approval"] == 0
         assert status["version"] == "2.0.0"
+
+
+class TestAiReasoningPrompt:
+    def test_prompt_does_not_leak_tool_names_into_profile_classification(self, make_runtime):
+        """The tool-loop prompt must not push every request into the VISION profile.
+
+        Listing tool names (screenshot/ocr/window) in the user turn made the
+        profile classifier read VOID's own tool menu and require a
+        vision-capable model, so ordinary tool tasks failed outright.
+        """
+        from void_backend.intelligence.profiles import classify_profile
+
+        rt = make_runtime(FakeExecutor())
+
+        class RecordingRouter:
+            _candidates = [object()]
+
+            def __init__(self) -> None:
+                self.messages: list[dict] = []
+
+            async def chat_completion(self, **kwargs):
+                self.messages = list(kwargs.get("messages") or [])
+                raise RuntimeError("stop after capture")
+
+            async def close(self) -> None:
+                return None
+
+        router = RecordingRouter()
+        rt._model_router = router  # type: ignore[assignment]
+        task = {"id": "t-prompt", "model": None, "profile": None}
+        rt._run_ai_reasoning(task, "list the open windows")  # type: ignore[arg-type]
+
+        user_text = ""
+        for message in router.messages:
+            if message.get("role") == "user":
+                user_text = str(message.get("content") or "")
+        assert user_text
+        assert classify_profile(user_text) != "VISION"
+        # The tool schemas travel through the provider's tools field instead.
+        assert "screenshot" not in user_text.lower()
+        assert "ocr" not in user_text.lower()

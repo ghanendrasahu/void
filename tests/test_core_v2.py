@@ -618,6 +618,20 @@ class TestRouterV2:
         assert classify_profile("hello") == "FAST"
         assert classify_profile("plan the architecture and compare trade-offs") == "REASONING"
 
+    def test_classify_profile_does_not_match_keywords_inside_words(self):
+        # "windows" must not trigger the VISION keyword "window": doing so
+        # forced a vision-capable model and failed when none was configured.
+        assert (
+            classify_profile(
+                "Use the list_windows tool to list the open windows, then tell me "
+                "how many windows are open in one short sentence."
+            )
+            != "VISION"
+        )
+        # A genuine vision request still routes to VISION.
+        assert classify_profile("take a screenshot of the current screen") == "VISION"
+        assert classify_profile("run OCR on the screen") == "VISION"
+
     def test_profile_primary_is_selected_and_fallback_used(self):
         a = ScriptedProvider(
             "a", {"a/model": ModelCapabilities(supports_tools=True)}, {"a/model": ErrorKind.SERVER}

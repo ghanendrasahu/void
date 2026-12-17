@@ -6,6 +6,7 @@ user through environment variables or the settings API.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from ..config import ModelRoutingConfig, ProfileConfig
@@ -222,6 +223,18 @@ def is_known_profile(name: str | None) -> bool:
     return bool(name) and str(name).strip().upper() in PROFILE_NAMES
 
 
+def _keyword_matches(text: str, keyword: str) -> bool:
+    """Match a profile keyword on word boundaries.
+
+    Plain substring matching misclassified ordinary requests: "list the open
+    windows" matched the VISION keyword "window" and forced a vision-capable
+    model, which failed outright when none was configured. Multi-word keywords
+    ("look at", "step by step") still match as a phrase.
+    """
+    pattern = r"(?<!\w)" + re.escape(keyword) + r"(?!\w)"
+    return re.search(pattern, text) is not None
+
+
 def classify_profile(text: str, requires_vision: bool = False) -> str:
     """Deterministically pick a specialist profile for a free-form request."""
     if requires_vision:
@@ -232,7 +245,7 @@ def classify_profile(text: str, requires_vision: bool = False) -> str:
     words = lowered.split()
     scores: dict[str, int] = {}
     for name, defaults in PROFILE_DEFAULTS.items():
-        score = sum(2 for keyword in defaults.keywords if keyword in lowered)
+        score = sum(2 for keyword in defaults.keywords if _keyword_matches(lowered, keyword))
         if score:
             scores[name] = score
     if not scores:

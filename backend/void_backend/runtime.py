@@ -709,12 +709,16 @@ class AgentRuntime:
         )
         if context:
             system += f"\n\nRelevant memories:\n{context}"
+        # Keep the user turn limited to the actual request. Listing the tool
+        # names here made the profile classifier read VOID's own tool menu
+        # (screenshot/ocr/window) and pick the VISION profile for every task,
+        # which then failed because no vision-capable model was configured.
+        # The tool schemas are already sent through the provider's tools field.
         prompt = (
             f"User request: {text}\n"
             "Direct commands available: open <app>, open <url>, open <path>, search for <query>, "
             "open chrome and search for <query>. Prefer a direct command when it fits; "
-            "otherwise use tools (screenshot, ocr, list_windows, focus_window, click, type_text, "
-            "key_press, open_app, open_url, wait) to act, then answer."
+            "otherwise use the provided tools to act, then answer."
         )
         messages = [
             {"role": "system", "content": system},
