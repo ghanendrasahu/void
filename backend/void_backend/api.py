@@ -12,7 +12,6 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import parse_qs
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -113,25 +112,28 @@ class SecurityMiddleware:
                 await send({"type": "websocket.close", "code": 4400})
             return
 
+        origin = headers.get("origin", "")
+        if origin and not is_allowed_origin(origin, self.settings):
+            if scope["type"] == "http":
+                await _send_json(send, 403, {"detail": "Origin not allowed"})
+            else:
+                await send({"type": "websocket.close", "code": 4403})
+            return
+
         if scope["type"] == "websocket":
             if self.settings.token_required:
-                query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-                token = (query.get("token") or [""])[0]
+                # Tokens are accepted only via the Authorization header so they
+                # never end up in URLs, access logs or browser history.
                 auth = headers.get("authorization", "")
-                if not token and auth.lower().startswith("bearer "):
-                    token = auth[7:].strip()
+                token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
                 if not self._authorized(token):
                     await send({"type": "websocket.close", "code": 4401})
                     return
             await self.app(scope, receive, send)
             return
 
-        origin = headers.get("origin", "")
-        if origin and not is_allowed_origin(origin, self.settings):
-            await _send_json(send, 403, {"detail": "Origin not allowed"})
-            return
-
-        if path.startswith("/api/v1") and self.settings.token_required:
+        method = str(scope.get("method", "GET")).upper()
+        if path.startswith("/api/v1") and method != "OPTIONS" and self.settings.token_required:
             auth = headers.get("authorization", "")
             token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
             if not self._authorized(token):
@@ -161,7 +163,36 @@ class SecurityMiddleware:
             await _send_json(send, 413, {"detail": "Request body too large"})
             return
 
-        await self.app(scope, receive, send)
+        # Read the body here so chunked requests without a Content-Length are
+        # capped too, then replay it to the application.
+        limit = self.settings.max_body_bytes
+        received = 0
+        chunks: list[bytes] = []
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"") or b""
+            received += len(chunk)
+            if received > limit:
+                await _send_json(send, 413, {"detail": "Request body too large"})
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        sent = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            # Fall back to the real receive so StreamingResponse still observes
+            # genuine client disconnects (it polls receive between chunks).
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 # ------------------------------------------------------------------ app state
@@ -200,29 +231,80 @@ def _routing_to_dict(routing: ModelRoutingConfig) -> dict[str, Any]:
     }
 
 
+_SECRET_HEADER_MARKERS = (
+    "authorization",
+    "api-key",
+    "apikey",
+    "x-key",
+    "token",
+    "secret",
+    "cookie",
+    "auth",
+)
+
+
+def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    """Drop credential-bearing headers before persisting provider configuration."""
+    clean: dict[str, str] = {}
+    for name, value in (headers or {}).items():
+        lowered = str(name).lower()
+        if any(marker in lowered for marker in _SECRET_HEADER_MARKERS):
+            continue
+        clean[str(name)] = str(value)
+    return clean
+
+
 def _providers_to_dict(providers: dict[str, ModelProviderConfig]) -> dict[str, Any]:
+    """Serialize providers for persistence without any secrets.
+
+    API keys live only in the encrypted SecretStore (or env vars), never in the
+    SQLite settings row.
+    """
     result: dict[str, Any] = {}
     for name, cfg in providers.items():
         result[name] = {
             "type": cfg.provider_type or cfg.name,
             "base_url": cfg.base_url,
-            "api_key": cfg.api_key,
+            "api_key": "",
             "api_key_env": cfg.api_key_env,
             "models": {model: dict(caps) for model, caps in cfg.model_capabilities.items()}
             or list(cfg.models),
             "enabled": cfg.enabled,
             "timeout": cfg.timeout,
             "max_retries": cfg.max_retries,
-            "headers": dict(cfg.headers),
+            "headers": _sanitize_headers(cfg.headers),
         }
     return result
+
+
+def _migrate_persisted_providers(persisted: dict[str, Any], secret_store: SecretStore) -> bool:
+    """Move plaintext keys from legacy persisted providers into SecretStore."""
+    changed = False
+    for name, entry in persisted.items():
+        if not isinstance(entry, dict):
+            continue
+        key_value = str(entry.get("api_key", "") or "")
+        if key_value:
+            secret_store.set_secret(f"provider:{name}", key_value)
+            entry["api_key"] = ""
+            changed = True
+        headers = entry.get("headers")
+        if isinstance(headers, dict):
+            sanitized = _sanitize_headers(headers)
+            if sanitized != headers:
+                entry["headers"] = sanitized
+                changed = True
+    return changed
 
 
 def build_runtime(settings: BackendSettings) -> AgentRuntime:
     """Create and start a runtime from settings, applying persisted overrides."""
     storage = Storage(settings.database_path)
+    secret_store = SecretStore(settings.secrets_path)
     persisted_providers = storage.get_json_setting("model_providers")
     if isinstance(persisted_providers, dict) and persisted_providers:
+        if _migrate_persisted_providers(persisted_providers, secret_store):
+            storage.set_json_setting("model_providers", persisted_providers)
         settings.model_providers = parse_providers(persisted_providers)
     persisted_routing = storage.get_json_setting("model_routing")
     if isinstance(persisted_routing, dict) and persisted_routing:
@@ -230,7 +312,6 @@ def build_runtime(settings: BackendSettings) -> AgentRuntime:
     persisted_permissions = storage.get_json_setting("permission_rules")
     if isinstance(persisted_permissions, dict):
         settings.permission_rules = {**settings.permission_rules, **persisted_permissions}
-    secret_store = SecretStore(settings.secrets_path)
     executor = build_executor(settings.executor_mode)
     runtime = AgentRuntime(
         settings=settings,
@@ -278,7 +359,14 @@ def create_app(
                 rt.storage.close()
             app.state.runtime = None
 
-    app = FastAPI(title="VOID Backend", version=VERSION, lifespan=lifespan)
+    app = FastAPI(
+        title="VOID Backend",
+        version=VERSION,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.settings = settings
     app.state.runtime = runtime
     app.state.token_provider = _token_provider
@@ -308,12 +396,32 @@ def _rt(request: Request) -> AgentRuntime:
 
 
 def _secret_store(request: Request) -> SecretStore:
-    store = getattr(request.app.state, "secret_store", None)
+    # The runtime owns the SecretStore that the model router reads from. Prefer
+    # it so keys written through the API are visible to the router immediately,
+    # including when the runtime is created lazily in the app lifespan.
+    runtime = getattr(request.app.state, "runtime", None)
+    store = getattr(runtime, "secret_store", None) if runtime is not None else None
+    if store is None:
+        store = getattr(request.app.state, "secret_store", None)
     if store is None:
         settings: BackendSettings = request.app.state.settings
         store = SecretStore(settings.secrets_path)
-        request.app.state.secret_store = store
+    request.app.state.secret_store = store
     return store
+
+
+def _message_text(content: Any) -> str:
+    """Extract plain text from a message content value (string or parts list)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        return "\n".join(parts)
+    return ""
 
 
 def _provider_error_to_http(exc: ProviderError) -> HTTPException:
@@ -448,7 +556,8 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
             provider=response.provider,
             finish_reason=response.finish_reason,
             usage=response.usage,
-            profile=payload.profile or classify_profile(messages[-1].get("content", "") if messages else ""),
+            profile=payload.profile
+            or classify_profile(_message_text(messages[-1].get("content", "")) if messages else ""),
         )
 
     @app.post("/api/v1/chat/stream")
@@ -458,7 +567,10 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
         if router is None or not getattr(router, "_candidates", None):
             raise HTTPException(status_code=503, detail="No models configured")
         messages = [m.model_dump(exclude_none=True) for m in payload.messages]
-        events: queue.Queue[tuple[str, Any] | None] = queue.Queue(maxsize=256)
+        # Unbounded queue: the producer runs on the shared router event loop and
+        # must never block there. If the client disconnects, `closed` stops it.
+        events: queue.SimpleQueue[tuple[str, Any] | None] = queue.SimpleQueue()
+        closed = threading.Event()
 
         async def _consume() -> None:
             try:
@@ -472,11 +584,15 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
                     temperature=payload.temperature,
                     max_tokens=payload.max_tokens,
                 ):
+                    if closed.is_set():
+                        return
                     events.put(("chunk", chunk))
             except ProviderError as exc:
-                events.put(("error", exc.to_dict()))
+                if not closed.is_set():
+                    events.put(("error", exc.to_dict()))
             except Exception as exc:  # noqa: BLE001
-                events.put(("error", {"error": "unknown", "message": str(exc)}))
+                if not closed.is_set():
+                    events.put(("error", {"error": "unknown", "message": str(exc)}))
             finally:
                 events.put(None)
 
@@ -487,23 +603,26 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
             threading.Thread(target=lambda: asyncio.run(_consume()), daemon=True).start()
 
         async def _iter() -> AsyncIterator[str]:
-            while True:
-                item = await asyncio.to_thread(events.get)
-                if item is None:
-                    break
-                kind, value = item
-                if kind == "chunk":
-                    data = {
-                        "delta": value.content,
-                        "done": bool(value.is_final),
-                        "finish_reason": value.finish_reason,
-                        "usage": value.usage,
-                        "model": value.model,
-                        "provider": value.provider,
-                    }
-                else:
-                    data = {"error": value, "done": True}
-                yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+            try:
+                while True:
+                    item = await asyncio.to_thread(events.get)
+                    if item is None:
+                        break
+                    kind, value = item
+                    if kind == "chunk":
+                        data = {
+                            "delta": value.content,
+                            "done": bool(value.is_final),
+                            "finish_reason": value.finish_reason,
+                            "usage": value.usage,
+                            "model": value.model,
+                            "provider": value.provider,
+                        }
+                    else:
+                        data = {"error": value, "done": True}
+                    yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+            finally:
+                closed.set()
 
         return StreamingResponse(_iter(), media_type="text/event-stream")
 
@@ -813,7 +932,9 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
 
             settings: BackendSettings = request.app.state.settings
             vision = VisionService(
-                max_dimension=settings.vision_max_dimension, cache_ttl=settings.screenshot_cache_ttl
+                max_dimension=settings.vision_max_dimension,
+                cache_ttl=settings.screenshot_cache_ttl,
+                image_roots=[settings.data_dir],
             )
             request.app.state.vision = vision
         return vision

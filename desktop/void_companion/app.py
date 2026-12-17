@@ -455,10 +455,10 @@ class CompanionApp(QObject):
         if self._panel:
             self._panel.set_state_text(state_str)
             task = data.get("current_task")
-            if task:
-                self._panel.set_task_text(f"Running: {task['text'][:60]}")
-            elif state == AgentState.AWAITING_APPROVAL:
+            if state == AgentState.AWAITING_APPROVAL:
                 self._panel.set_task_text("Waiting for your approval in the dashboard")
+            elif task:
+                self._panel.set_task_text(f"Running: {task['text'][:60]}")
             elif state == AgentState.IDLE:
                 self._panel.set_task_text("Ready")
             else:

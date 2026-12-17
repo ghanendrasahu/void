@@ -524,20 +524,25 @@ class AnthropicProvider(ModelProvider):
                 text = msg.content if isinstance(msg.content, str) else json.dumps(msg.content)
                 system_parts.append(text)
             elif msg.role == "tool":
-                result.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": msg.tool_call_id or "",
-                                "content": msg.content
-                                if isinstance(msg.content, str)
-                                else json.dumps(msg.content),
-                            }
-                        ],
-                    }
-                )
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id or "",
+                    "content": msg.content if isinstance(msg.content, str) else json.dumps(msg.content),
+                }
+                previous = result[-1] if result else None
+                if (
+                    previous is not None
+                    and previous.get("role") == "user"
+                    and isinstance(previous.get("content"), list)
+                    and all(
+                        isinstance(part, dict) and part.get("type") == "tool_result"
+                        for part in previous["content"]
+                    )
+                ):
+                    # Parallel tool calls must answer in one user message.
+                    previous["content"].append(block)
+                else:
+                    result.append({"role": "user", "content": [block]})
             elif msg.role == "assistant" and msg.tool_calls:
                 converted = self._convert_content(msg.content)
                 if isinstance(converted, str):
@@ -810,8 +815,34 @@ class OllamaProvider(ModelProvider):
                     entry["images"] = images
             else:
                 entry["content"] = msg.content
+            if msg.tool_call_id and msg.role == "tool":
+                entry["tool_call_id"] = msg.tool_call_id
             if msg.tool_calls:
-                entry["tool_calls"] = msg.tool_calls
+                converted_calls: list[dict[str, Any]] = []
+                for call in msg.tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    raw_args = fn.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+                    elif isinstance(raw_args, dict):
+                        parsed_args = raw_args
+                    else:
+                        parsed_args = {}
+                    converted_calls.append(
+                        {
+                            "function": {
+                                "name": str(fn.get("name") or ""),
+                                "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+                            }
+                        }
+                    )
+                if converted_calls:
+                    entry["tool_calls"] = converted_calls
             result.append(entry)
         return result
 

@@ -28,9 +28,16 @@ class ScreenshotInputError(Exception):
 class VisionService:
     """Owns screen capture + analyzer instances; imports optional deps lazily."""
 
-    def __init__(self, max_dimension: int = 1280, cache_ttl: float = 0.5) -> None:
+    def __init__(
+        self,
+        max_dimension: int = 1280,
+        cache_ttl: float = 0.5,
+        image_roots: list[Path] | None = None,
+    ) -> None:
         self.max_dimension = max(256, int(max_dimension))
         self.cache_ttl = max(0.0, float(cache_ttl))
+        # When set, OCR image_path must live under one of these directories.
+        self.image_roots = [Path(root).resolve() for root in image_roots] if image_roots else None
         self._capture: ScreenCapture | None = None
         self._analyzer: ScreenAnalyzer | None = None
 
@@ -122,6 +129,10 @@ class VisionService:
             path = Path(image_path).expanduser()
             if path.suffix.lower() not in _IMAGE_SUFFIXES:
                 raise ScreenshotInputError("image_path must be a PNG/JPEG/BMP/WEBP image")
+            if self.image_roots is not None:
+                resolved = path.resolve()
+                if not any(resolved.is_relative_to(root) for root in self.image_roots):
+                    raise ScreenshotInputError("image_path must be inside the VOID data directory")
             if not path.is_file():
                 raise ScreenshotInputError("image_path does not exist")
             if path.stat().st_size > _MAX_IMAGE_BYTES:

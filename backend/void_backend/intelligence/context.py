@@ -100,28 +100,54 @@ def trim_messages(
         else:
             conversation.append(message)
 
-    kept_reversed: list[ChatMessage] = []
+    # Keep assistant tool calls and their tool results together: dropping only
+    # one side makes OpenAI/Anthropic reject the conversation.
+    groups: list[list[ChatMessage]] = []
+    index = 0
+    while index < len(conversation):
+        message = conversation[index]
+        if message.role == "assistant" and message.tool_calls:
+            group = [message]
+            index += 1
+            while index < len(conversation) and conversation[index].role == "tool":
+                group.append(conversation[index])
+                index += 1
+            groups.append(group)
+            continue
+        if message.role == "tool" and groups:
+            groups[-1].append(message)
+        else:
+            groups.append([message])
+        index += 1
+
+    kept_groups_reversed: list[list[ChatMessage]] = []
     used = sum(message_tokens(m) for m in system_messages)
-    for message in reversed(conversation):
-        cost = message_tokens(message)
+    for group in reversed(groups):
+        cost = sum(message_tokens(message) for message in group)
         if used + cost <= budget:
-            kept_reversed.append(message)
+            kept_groups_reversed.append(group)
             used += cost
             continue
-        if not kept_reversed:
-            # Always keep the newest message, truncated to fit what is left.
-            allowed = max(64, budget - used)
-            kept_reversed.append(
-                ChatMessage(
-                    role=message.role,
-                    content=_truncate_content(message.content, allowed),
-                    tool_calls=message.tool_calls,
-                    tool_call_id=message.tool_call_id,
+        if not kept_groups_reversed:
+            # Always keep the newest group, trimming its text to what is left.
+            allowed = max(64, (budget - used) // max(1, len(group)))
+            trimmed_part: list[ChatMessage] = []
+            for message in group:
+                if message_tokens(message) <= allowed:
+                    trimmed_part.append(message)
+                    continue
+                trimmed_part.append(
+                    ChatMessage(
+                        role=message.role,
+                        content=_truncate_content(message.content, allowed),
+                        tool_calls=message.tool_calls,
+                        tool_call_id=message.tool_call_id,
+                    )
                 )
-            )
+            kept_groups_reversed.append(trimmed_part)
             used = budget
-        # Older messages that don't fit are dropped.
-    kept_reversed.reverse()
+        # Older groups that don't fit are dropped.
+    kept_reversed = [message for group in reversed(kept_groups_reversed) for message in group]
     return [*system_messages, *kept_reversed]
 
 

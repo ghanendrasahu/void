@@ -162,16 +162,32 @@ class LocalKeyProtector:
                 os.chmod(self.key_path, 0o600)
             return key
 
-    def _crypt(self, data: bytes) -> bytes:
-        key = self._key()
-        stream = hashlib.shake_256(key).digest(len(data))
+    _NONCE_LEN = 16
+    _PREFIX = b"V2"
+
+    def _keystream(self, key: bytes, nonce: bytes, length: int) -> bytes:
+        return hashlib.shake_256(key + nonce).digest(length)
+
+    def _crypt(self, data: bytes, nonce: bytes) -> bytes:
+        stream = self._keystream(self._key(), nonce, len(data))
+        return bytes(a ^ b for a, b in zip(data, stream, strict=True))
+
+    def _legacy_crypt(self, data: bytes) -> bytes:
+        # Original (pre-nonce) scheme: keystream derived from the key alone.
+        stream = hashlib.shake_256(self._key()).digest(len(data))
         return bytes(a ^ b for a, b in zip(data, stream, strict=True))
 
     def protect(self, data: bytes) -> bytes:
-        return self._crypt(data)
+        # Random nonce per record so identical secrets encrypt differently.
+        nonce = secrets.token_bytes(self._NONCE_LEN)
+        return self._PREFIX + nonce + self._crypt(data, nonce)
 
     def unprotect(self, data: bytes) -> bytes:
-        return self._crypt(data)
+        if data.startswith(self._PREFIX) and len(data) >= len(self._PREFIX) + self._NONCE_LEN:
+            nonce = data[len(self._PREFIX) : len(self._PREFIX) + self._NONCE_LEN]
+            payload = data[len(self._PREFIX) + self._NONCE_LEN :]
+            return self._crypt(payload, nonce)
+        return self._legacy_crypt(data)
 
 
 def default_protector(secrets_path: Path) -> Protector:

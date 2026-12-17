@@ -356,6 +356,7 @@ class TestProviderToolSupport:
                     content="",
                     tool_calls=[tool_call("list_windows", call_id="o1")],
                 ),
+                ChatMessage(role="tool", content='{"ok": true}', tool_call_id="o1"),
             ],
             model="llama3.1",
             tools=[{"type": "function", "function": {"name": "list_windows", "parameters": {}}}],
@@ -364,7 +365,14 @@ class TestProviderToolSupport:
         await provider.close()
 
         assert captured["body"]["tools"][0]["function"]["name"] == "list_windows"
-        assert captured["body"]["messages"][1]["tool_calls"][0]["id"] == "o1"
+        # Ollama expects tool arguments as an object, not a JSON string, and no
+        # OpenAI-style id/type fields.
+        assistant_call = captured["body"]["messages"][1]["tool_calls"][0]
+        assert "id" not in assistant_call
+        assert "type" not in assistant_call
+        assert assistant_call["function"] == {"name": "list_windows", "arguments": {}}
+        # Tool results keep their tool_call_id so the model can pair them.
+        assert captured["body"]["messages"][2]["tool_call_id"] == "o1"
         assert response.tool_calls == [
             {
                 "id": "ollama_0",

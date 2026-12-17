@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from enum import StrEnum
 from pathlib import Path
@@ -488,11 +489,14 @@ class VoidIcon(QWidget):
             self._clamp_to_screens(new_pos)
             self.move(new_pos)
             self._settings.position = {"x": new_pos.x(), "y": new_pos.y()}
-            self._settings.save()
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._drag_start is not None:
+                # Persist the position once per drag, not on every mouse move.
+                with contextlib.suppress(OSError):
+                    self._settings.save()
             self._drag_start = None
             event.accept()
 

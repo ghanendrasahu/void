@@ -127,7 +127,6 @@ class AgentRuntime:
         self._worker_thread: threading.Thread | None = None
         self._bus = EventBus()
         self._approvals: dict[str, _Approval] = {}
-        self._approved_commands: set[str] = set()
         self._model_router: ModelRouter | None = None
         self._router_loop: asyncio.AbstractEventLoop | None = None
         self._router_thread: threading.Thread | None = None
@@ -333,6 +332,8 @@ class AgentRuntime:
                 approval = self._approvals.setdefault(task_id, _Approval())
                 approval.decision = False
                 approval.note = "cancelled"
+                if task_id == self.current_task_id:
+                    self._cancel_current.set()
             approval.event.set()
             return True
         if task_id == self.current_task_id:
@@ -347,6 +348,9 @@ class AgentRuntime:
             return False
         with self._lock:
             approval = self._approvals.setdefault(task_id, _Approval())
+            # First decision wins: a cancel or a prior approval must not be overwritten.
+            if approval.decision is not None:
+                return False
             approval.decision = bool(approved)
             approval.note = note
         approval.event.set()
@@ -501,8 +505,9 @@ class AgentRuntime:
                 progress=min(90, 10 + attempts * 20),
             )
             current = self.storage.get_task(task_id) or task
-            pre_approved = current.get("approval_status") == "approved"
-            outcome = self._attempt(current, text, approved=pre_approved)
+            # Approval never carries over between attempts: each attempt must be
+            # approved for the exact action it is about to run.
+            outcome = self._attempt(current, text)
             if outcome.status == "awaiting_approval":
                 return
             if outcome.status == "completed":
@@ -542,20 +547,19 @@ class AgentRuntime:
         )
         return not any(marker in lowered for marker in non_retryable_markers)
 
-    def _attempt(self, task: dict[str, Any], text: str, *, approved: bool) -> _Outcome:
+    def _attempt(self, task: dict[str, Any], text: str) -> _Outcome:
         """Evaluate permissions, execution and (if needed) AI reasoning once."""
         task_id = task["id"]
         assessment = self.permission_policy.assess_text(text)
         if assessment.blocked:
             return _Outcome("failed", error=f"Blocked by permission policy: {assessment.reason}")
-        approval_pending = assessment.requires_approval and not approved
-        if approval_pending:
+        if assessment.requires_approval:
             return self._request_approval(task_id, text, assessment.category, assessment.reason)
 
         handler = self._pick_executor(text)
         if handler is not None:
             self._set_state(AgentState.EXECUTING)
-            return self._run_executor(task_id, text, approved=approved)
+            return self._run_executor(task_id, text, approved=False)
 
         router = self._model_router
         if router is not None and getattr(router, "_candidates", None):
@@ -564,10 +568,10 @@ class AgentRuntime:
             if ai_outcome is not None:
                 return ai_outcome
             if command:
-                return self._run_command_with_permissions(task_id, command, approved=approved)
+                return self._run_command_with_permissions(task_id, command)
 
         # No executor match and no AI models configured: let the executor report.
-        return self._run_executor(task_id, text, approved=approved)
+        return self._run_executor(task_id, text, approved=False)
 
     def _pick_executor(self, text: str) -> TaskExecutor | None:
         try:
@@ -608,16 +612,14 @@ class AgentRuntime:
         self.storage.update_step(step["id"], status="failed", error=message, finished_at=utc_now())
         return _Outcome("failed", error=message)
 
-    def _run_command_with_permissions(
-        self, task_id: str, command: str, *, approved: bool = False
-    ) -> _Outcome:
+    def _run_command_with_permissions(self, task_id: str, command: str) -> _Outcome:
         assessment = self.permission_policy.assess_text(command)
         if assessment.blocked:
             return _Outcome("failed", error=f"Blocked by permission policy: {assessment.reason}")
-        if assessment.requires_approval and not approved:
+        if assessment.requires_approval:
             return self._request_approval(task_id, command, assessment.category, assessment.reason)
         self._set_state(AgentState.EXECUTING)
-        return self._run_executor(task_id, command, approved=approved)
+        return self._run_executor(task_id, command, approved=False)
 
     def _await_approval(self, task_id: str, preview: str, category: str, reason: str) -> bool:
         """Pause until the user approves or rejects the pending action."""
@@ -639,10 +641,10 @@ class AgentRuntime:
                 break
         if self._stop_worker.is_set() or self._cancel_current.is_set():
             return False
-        if approval.decision is None or not approval.decision:
+        note = (approval.note or "").strip()
+        if approval.decision is None or not approval.decision or note.lower() == "cancelled":
             return False
-        note = approval.note.strip()
-        if note and note.lower() != "cancelled":
+        if note:
             self.storage.add_step(task_id, "approval", {"note": note}, status="completed")
         self.storage.update_task(
             task_id,
@@ -656,15 +658,10 @@ class AgentRuntime:
     def _request_approval(self, task_id: str, command: str, category: str, reason: str) -> _Outcome:
         if not self._await_approval(task_id, command, category, reason):
             return _Outcome("cancelled")
-        with self._lock:
-            self._cancel_current.clear()
-            self._approved_commands.add(task_id)
-        return self._execute_after_approval(task_id, command)
-
-    def _execute_after_approval(self, task_id: str, command: str) -> _Outcome:
-        approved = task_id in self._approved_commands
-        self._approved_commands.discard(task_id)
-        return self._run_executor(task_id, command, approved=approved)
+        if self._cancel_current.is_set() or self._stop_worker.is_set():
+            return _Outcome("cancelled")
+        # The approval covers this exact command only, once.
+        return self._run_executor(task_id, command, approved=True)
 
     def _finish(self, task_id: str, outcome: _Outcome, text: str) -> None:
         verified = bool(outcome.verified)
@@ -743,7 +740,8 @@ class AgentRuntime:
         try:
             result = self.run_coro(_run_tool_loop())
         except ProviderError as exc:
-            if exc.kind is not ErrorKind.NO_MODELS:
+            no_tool_support = exc.kind is ErrorKind.CAPABILITY and "tool" in str(exc).lower()
+            if exc.kind is not ErrorKind.NO_MODELS and not no_tool_support:
                 return _Outcome("failed", error=f"AI reasoning failed: {exc}"), None
             # No tool-capable model is configured: fall back to JSON-only reasoning.
             try:

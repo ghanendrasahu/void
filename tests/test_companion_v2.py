@@ -84,7 +84,8 @@ class TestApiClientV2:
 
     def test_ws_url_scheme_and_token(self):
         client = VoidApiClient("https://example.test/", token="t0k")
-        assert client.ws_url() == "wss://example.test/api/v1/ws?token=t0k"
+        assert client.ws_url() == "wss://example.test/api/v1/ws"
+        assert "t0k" not in client.ws_url()
         plain = VoidApiClient("http://127.0.0.1:8765")
         assert plain.ws_url() == "ws://127.0.0.1:8765/api/v1/ws"
 
@@ -132,7 +133,8 @@ class TestApiClientV2:
         monkeypatch.setattr(websockets, "connect", FakeConnect)
         seen = [payload async for payload in client.ws_status_stream()]
         assert seen == [{"state": "idle"}]
-        assert captured["url"].endswith("/api/v1/ws?token=tok")
+        assert captured["url"].endswith("/api/v1/ws")
+        assert "token" not in captured["url"]
         assert captured["kwargs"]["additional_headers"] == {"Authorization": "Bearer tok"}
         await client.close()
 

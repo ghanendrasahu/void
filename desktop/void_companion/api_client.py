@@ -123,16 +123,13 @@ class VoidApiClient:
 
     # ------------------------------------------------------------------ websocket
     def ws_url(self) -> str:
-        """Build the authenticated WebSocket URL for the status stream."""
+        """Build the WebSocket URL; the token travels in the Authorization header."""
         base = self.base_url
         if base.startswith("https://"):
             base = "wss://" + base[len("https://") :]
         elif base.startswith("http://"):
             base = "ws://" + base[len("http://") :]
-        url = base + "/api/v1/ws"
-        if self.token:
-            url += f"?token={self.token}"
-        return url
+        return base + "/api/v1/ws"
 
     @asynccontextmanager
     async def ws_connect(self) -> AsyncIterator[Any]:
