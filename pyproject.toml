@@ -58,6 +58,7 @@ where = ["backend", "desktop"]
 void_companion = ["assets/*.svg", "assets/*.png"]
 
 [tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["backend", "desktop"]
 addopts = "-q"

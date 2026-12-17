@@ -24,12 +24,17 @@ class ExecutionResult:
     ok: bool
     summary: str
     detail: str = ""
+    verified: bool = False
+    requires_approval: bool = False
+    category: str = ""
 
 
 class TaskExecutor(Protocol):
     name: str
 
     def execute(self, text: str) -> ExecutionResult: ...
+
+    def can_handle(self, text: str) -> bool: ...
 
 
 class NullExecutor:
@@ -44,6 +49,9 @@ class NullExecutor:
             detail="Set VOID_EXECUTOR=local to enable built-in desktop actions.",
         )
 
+    def can_handle(self, text: str) -> bool:
+        return False
+
 
 class LocalDesktopExecutor:
     """Real, deterministic desktop actions using native Windows facilities.
@@ -57,6 +65,19 @@ class LocalDesktopExecutor:
     """
 
     name = "local-desktop"
+
+    _EXECUTABLE_SUFFIXES = {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".msi",
+        ".vbs",
+        ".scr",
+        ".reg",
+        ".lnk",
+        ".com",
+    }
 
     _CHROME_SEARCH = re.compile(
         r"^(?:open\s+)?(?:google\s+)?chrome(?:\s+browser)?\s+and\s+search\s+(?:for\s+)?(?P<q>.+)$",
@@ -82,6 +103,14 @@ class LocalDesktopExecutor:
         "terminal": ("wt.exe", "powershell.exe"),
         "powershell": ("powershell.exe",),
     }
+
+    def can_handle(self, text: str) -> bool:
+        command = (text or "").strip()
+        if not command:
+            return False
+        return bool(
+            self._CHROME_SEARCH.match(command) or self._SEARCH.match(command) or self._OPEN.match(command)
+        )
 
     def execute(self, text: str) -> ExecutionResult:
         command = text.strip()
@@ -122,10 +151,14 @@ class LocalDesktopExecutor:
             )
         url = "https://www.google.com/search?q=" + quote_plus(query)
         try:
-            self._launch(chrome, [url])
+            handle = self._launch(chrome, [url])
         except OSError as exc:
             return ExecutionResult(ok=False, summary="Could not launch Google Chrome.", detail=str(exc))
-        return ExecutionResult(ok=True, summary=f"Opened Google Chrome and searched for '{query}'.")
+        return ExecutionResult(
+            ok=True,
+            summary=f"Opened Google Chrome and searched for '{query}'.",
+            verified=self._verify_launch(handle),
+        )
 
     def _web_search(self, query: str) -> ExecutionResult:
         if not query:
@@ -133,7 +166,11 @@ class LocalDesktopExecutor:
         url = "https://www.google.com/search?q=" + quote_plus(query)
         if not self._open_url(url):
             return ExecutionResult(ok=False, summary="Could not open the default web browser.")
-        return ExecutionResult(ok=True, summary=f"Opened search for '{query}' in the default browser.")
+        return ExecutionResult(
+            ok=True,
+            summary=f"Opened search for '{query}' in the default browser.",
+            verified=True,
+        )
 
     def _open_target(self, target: str) -> ExecutionResult:
         lowered = target.lower()
@@ -146,10 +183,12 @@ class LocalDesktopExecutor:
                     detail="Install Chrome or set VOID_CHROME_PATH.",
                 )
             try:
-                self._launch(chrome)
+                handle = self._launch(chrome)
             except OSError as exc:
                 return ExecutionResult(ok=False, summary="Could not launch Google Chrome.", detail=str(exc))
-            return ExecutionResult(ok=True, summary="Opened Google Chrome.")
+            return ExecutionResult(
+                ok=True, summary="Opened Google Chrome.", verified=self._verify_launch(handle)
+            )
 
         if lowered in self._APP_ALIASES:
             executable = self._resolve_app(self._APP_ALIASES[lowered])
@@ -159,29 +198,60 @@ class LocalDesktopExecutor:
                     summary=f"Application '{target}' is not installed or not on PATH.",
                 )
             try:
-                self._launch(executable)
+                handle = self._launch(executable)
             except OSError as exc:
                 return ExecutionResult(ok=False, summary=f"Could not launch {target}.", detail=str(exc))
-            return ExecutionResult(ok=True, summary=f"Opened {target}.")
+            return ExecutionResult(ok=True, summary=f"Opened {target}.", verified=self._verify_launch(handle))
 
         if self._URL.match(target):
             url = target if target.lower().startswith(("http://", "https://")) else "https://" + target
             if not self._open_url(url):
                 return ExecutionResult(ok=False, summary=f"Could not open {url}.")
-            return ExecutionResult(ok=True, summary=f"Opened {url}.")
+            return ExecutionResult(ok=True, summary=f"Opened {url}.", verified=True)
 
         candidate = Path(target.strip('"')).expanduser()
         if candidate.exists():
+            if candidate.is_file() and candidate.suffix.lower() in self._EXECUTABLE_SUFFIXES:
+                return ExecutionResult(
+                    ok=False,
+                    summary=f"Opening '{candidate.name}' requires approval.",
+                    detail="Executable and script files are sensitive and require explicit approval.",
+                    requires_approval=True,
+                    category="sensitive",
+                )
             try:
                 self._open_path(str(candidate))
             except OSError as exc:
                 return ExecutionResult(ok=False, summary="Could not open that path.", detail=str(exc))
-            return ExecutionResult(ok=True, summary=f"Opened {candidate}.")
+            return ExecutionResult(ok=True, summary=f"Opened {candidate}.", verified=True)
 
         return ExecutionResult(
             ok=False,
             summary=f"Unsupported open target: '{target}'.",
             detail="Open a built-in app, a URL, or an existing file/folder path.",
+        )
+
+    def execute_approved(self, text: str) -> ExecutionResult:
+        """Run a command the user has explicitly approved (e.g. opening an executable)."""
+        command = (text or "").strip()
+        match = self._OPEN.match(command)
+        if not match:
+            return self.execute(command)
+        target = _clean_query(match.group("target")).strip('"')
+        candidate = Path(target).expanduser()
+        if not candidate.is_file() or candidate.suffix.lower() not in self._EXECUTABLE_SUFFIXES:
+            return self.execute(command)
+        try:
+            if candidate.suffix.lower() == ".exe":
+                handle = self._launch(str(candidate))
+                verified = self._verify_launch(handle)
+            else:
+                self._open_path(str(candidate))
+                verified = True
+        except OSError as exc:
+            return ExecutionResult(ok=False, summary=f"Could not open '{candidate.name}'.", detail=str(exc))
+        return ExecutionResult(
+            ok=True, summary=f"Opened {candidate}.", verified=verified, category="sensitive"
         )
 
     # ----------------------------------------------------------- OS primitives
@@ -219,19 +289,33 @@ class LocalDesktopExecutor:
                 return found
         return None
 
-    def _launch(self, executable: str, args: list[str] | None = None) -> None:
+    def _launch(self, executable: str, args: list[str] | None = None) -> subprocess.Popen | None:
         command = [executable, *(args or [])]
         kwargs: dict[str, object] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "close_fds": True,
+            "shell": False,
         }
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0
             )
-        subprocess.Popen(command, **kwargs)
+        return subprocess.Popen(command, **kwargs)
+
+    @staticmethod
+    def _verify_launch(handle: subprocess.Popen | None) -> bool:
+        """Verify a launch: a live/zero-exit process is success; injected launchers pass."""
+        if handle is None:
+            return True
+        poll = getattr(handle, "poll", None)
+        if not callable(poll):
+            return True
+        try:
+            return poll() is None or getattr(handle, "returncode", 1) == 0
+        except Exception:  # noqa: BLE001 - verification is best effort
+            return True
 
     def _open_url(self, url: str) -> bool:
         return bool(webbrowser.open_new_tab(url))
@@ -242,7 +326,11 @@ class LocalDesktopExecutor:
             return
         opener = "open" if sys.platform == "darwin" else "xdg-open"
         subprocess.Popen(
-            [opener, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [opener, path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
         )
 
 

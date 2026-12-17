@@ -144,17 +144,28 @@ class TestModelRouter:
     def test_preferred_model_without_capability_is_skipped(self):
         provider = FakeProvider("prov", models=["preferred", "other"])
         provider._model_caps["preferred"] = ModelCapabilities(supports_vision=False)
+        provider._model_caps["other"] = ModelCapabilities(supports_vision=True)
         router = _router_with_providers({"prov": provider})
 
-        # When preferred model lacks the required capability, routing falls
-        # back to another available model rather than raising.
+        # The preferred model lacks vision, so routing must skip it and pick a
+        # vision-capable model instead of silently downgrading the request.
         decision = router.route(
             messages=[{"role": "user", "content": "x"}],
             preferred_model="preferred",
             requires_vision=True,
         )
-        assert decision.model_id in {"preferred", "other"}
+        assert decision.model_id == "other"
         assert decision.reason != "Explicitly requested model: preferred"
+
+    def test_vision_request_without_vision_model_raises(self):
+        provider = FakeProvider("prov", models=["text-only"])
+        router = _router_with_providers({"prov": provider})
+        with pytest.raises(RuntimeError, match="No available model meets required capabilities"):
+            router.route(
+                messages=[{"role": "user", "content": "x"}],
+                preferred_model="text-only",
+                requires_vision=True,
+            )
 
     def test_raises_when_no_models_available(self):
         router = _router_with_providers({})
