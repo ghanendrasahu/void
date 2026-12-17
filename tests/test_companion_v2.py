@@ -26,6 +26,7 @@ from void_companion.config import (
 from void_companion.widgets import (
     AgentState,
     DashboardWindow,
+    LauncherMenu,
     QuickCommandPanel,
     SettingsDialog,
     VoidIcon,
@@ -412,3 +413,110 @@ class TestCompanionAppV2:
             assert called.wait(timeout=5.0)
         finally:
             companion.shutdown()
+
+
+class TestCompanionIdleOnlyUX:
+    """The companion must rest as a single floating mark.
+
+    Regression coverage for the "it opens every screen on launch" complaint:
+    startup shows only the icon, single click opens nothing, and double click
+    reveals the compact launcher rather than the full dashboard.
+    """
+
+    def test_initialize_creates_no_panel_dashboard_or_launcher(self, settings):
+        companion = CompanionApp(settings)
+        companion._api.health = AsyncMock(return_value={"status": "ok"})  # type: ignore[method-assign]
+        companion.initialize()
+        try:
+            assert companion._icon is not None
+            assert companion._panel is None
+            assert companion._dashboard is None
+            assert companion._launcher is None
+            assert companion._icon.isVisible()
+        finally:
+            companion.shutdown()
+
+    def test_single_click_opens_no_window(self, settings):
+        companion = CompanionApp(settings)
+        companion._icon = VoidIcon(settings)
+        try:
+            companion._on_icon_click()
+            assert companion._panel is None
+            assert companion._dashboard is None
+            assert companion._launcher is None
+            # The icon briefly pulses to acknowledge the click.
+            assert companion._icon.state() == AgentState.LISTENING
+        finally:
+            companion._icon.close()
+
+    def test_double_click_creates_launcher_not_dashboard(self, settings):
+        companion = CompanionApp(settings)
+        companion._icon = VoidIcon(settings)
+        try:
+            companion._on_icon_double_click()
+            assert companion._launcher is not None
+            assert companion._dashboard is None
+            assert companion._panel is None
+        finally:
+            companion._icon.close()
+
+    def test_launcher_actions_emit_expected_signals(self, settings):
+        launcher = LauncherMenu(settings)
+        seen: list[str] = []
+        launcher.quick_command_requested.connect(lambda: seen.append("quick"))
+        launcher.voice_requested.connect(lambda: seen.append("voice"))
+        launcher.open_dashboard_requested.connect(lambda: seen.append("dashboard"))
+        launcher.open_settings_requested.connect(lambda: seen.append("settings"))
+        launcher.hide_requested.connect(lambda: seen.append("hide"))
+
+        by_label = {action.text(): action for action in launcher.actions() if action.text()}
+        assert set(by_label) == {
+            "Quick Command",
+            "Voice Command",
+            "Dashboard",
+            "Settings",
+            "Hide Companion",
+        }
+
+        by_label["Quick Command"].trigger()
+        by_label["Voice Command"].trigger()
+        by_label["Dashboard"].trigger()
+        by_label["Settings"].trigger()
+        by_label["Hide Companion"].trigger()
+
+        assert seen == ["quick", "voice", "dashboard", "settings", "hide"]
+        launcher.close()
+
+    def test_panel_is_created_lazily_on_demand(self, settings):
+        companion = CompanionApp(settings)
+        companion._icon = VoidIcon(settings)
+        try:
+            assert companion._panel is None
+            companion._show_panel()
+            assert companion._panel is not None
+            assert companion._panel.isVisibleTo(companion._panel)
+        finally:
+            companion._icon.close()
+            if companion._panel:
+                companion._panel.close()
+
+    def test_icon_hint_runs_only_while_idle(self, settings):
+        icon = VoidIcon(settings)
+        try:
+            icon.set_state(AgentState.IDLE)
+            assert icon._hint_timer is not None and icon._hint_timer.isActive()
+
+            icon.set_state(AgentState.THINKING)
+            assert not icon._hint_timer.isActive()
+
+            icon.set_state(AgentState.IDLE)
+            assert icon._hint_timer.isActive()
+        finally:
+            icon.close()
+
+    def test_tooltip_prompts_double_click(self, settings):
+        icon = VoidIcon(settings)
+        try:
+            assert "double-click" in icon.toolTip().lower()
+        finally:
+            icon.close()

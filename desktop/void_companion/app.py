@@ -19,6 +19,7 @@ from .config import COMPANION_VERSION, CompanionSettings, load_companion_setting
 from .widgets import (
     AgentState,
     DashboardWindow,
+    LauncherMenu,
     QuickCommandPanel,
     SettingsDialog,
     TrayMenu,
@@ -40,10 +41,12 @@ class CompanionApp(QObject):
         self._settings = settings
         self._api = VoidApiClient(settings.api_url, token=resolve_api_token(settings))
 
-        # Core UI components
+        # Core UI components. Only the icon exists at startup; every other
+        # surface is created lazily when the user asks for it.
         self._icon: VoidIcon | None = None
         self._panel: QuickCommandPanel | None = None
         self._dashboard: DashboardWindow | None = None
+        self._launcher: LauncherMenu | None = None
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: TrayMenu | None = None
 
@@ -71,9 +74,12 @@ class CompanionApp(QObject):
 
     # -------------------------------------------------------------------- init
     def initialize(self) -> None:
-        """Create all UI components and show the icon."""
+        """Create the floating icon and start the background services.
+
+        Nothing else is shown. The companion rests as a single floating mark
+        on the desktop until the user double-clicks it.
+        """
         self._create_icon()
-        self._create_panel()
         self._create_tray()
         self._connect_signals()
 
@@ -81,6 +87,7 @@ class CompanionApp(QObject):
         pos = self._settings.position
         self._icon.move(pos.get("x", 50), pos.get("y", 50))
         self._icon.show()
+        self._icon.start_hint()
 
         # Start background asyncio loop for API calls
         self._start_background_loop()
@@ -104,6 +111,8 @@ class CompanionApp(QObject):
             self._panel.close()
         if self._dashboard:
             self._dashboard.close()
+        if self._launcher:
+            self._launcher.close()
         if self._tray:
             self._tray.hide()
 
@@ -140,9 +149,25 @@ class CompanionApp(QObject):
     def _create_icon(self) -> None:
         self._icon = VoidIcon(self._settings)
 
-    def _create_panel(self) -> None:
-        self._panel = QuickCommandPanel(self._settings)
-        self._panel.hide()
+    def _ensure_panel(self) -> QuickCommandPanel:
+        """Create the quick command panel on first use."""
+        if self._panel is None:
+            self._panel = QuickCommandPanel(self._settings)
+            self._panel.command_submitted.connect(self._on_panel_command)
+            self._panel.expand_requested.connect(self._show_dashboard)
+            self._panel.voice_requested.connect(self._on_voice_request)
+        return self._panel
+
+    def _ensure_launcher(self) -> LauncherMenu:
+        """Create the double-click launcher on first use."""
+        if self._launcher is None:
+            self._launcher = LauncherMenu(self._settings)
+            self._launcher.quick_command_requested.connect(self._show_panel)
+            self._launcher.voice_requested.connect(self._on_voice_request)
+            self._launcher.open_dashboard_requested.connect(self._show_dashboard)
+            self._launcher.open_settings_requested.connect(self._show_settings)
+            self._launcher.hide_requested.connect(self._hide_companion)
+        return self._launcher
 
     def _create_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -155,10 +180,9 @@ class CompanionApp(QObject):
         self._tray.activated.connect(self._on_tray_activated)
 
         # Build menu
-        self._tray_menu.add_action("Open VOID", self._show_dashboard)
         self._tray_menu.add_action("Quick Command", self._show_panel)
         self._tray_menu.add_action("Voice Command", self._on_voice_request)
-        self._tray_menu.add_action("Check Agent Status", self._check_agent_status)
+        self._tray_menu.add_action("Dashboard", self._show_dashboard)
         self._tray_menu.addSeparator()
         self._tray_menu.add_action("Show Companion", self._show_companion)
         self._tray_menu.add_action("Hide Companion", self._hide_companion)
@@ -192,15 +216,10 @@ class CompanionApp(QObject):
     # ---------------------------------------------------------------- signals
     def _connect_signals(self) -> None:
         assert self._icon
-        assert self._panel
 
         self._icon.clicked.connect(self._on_icon_click)
         self._icon.double_clicked.connect(self._on_icon_double_click)
         self._icon.right_clicked.connect(self._on_icon_right_click)
-
-        self._panel.command_submitted.connect(self._on_panel_command)
-        self._panel.expand_requested.connect(self._show_dashboard)
-        self._panel.voice_requested.connect(self._on_voice_request)
 
         self.status_updated.connect(self._on_status_updated)
         self.connection_changed.connect(self._on_connection_changed)
@@ -249,22 +268,27 @@ class CompanionApp(QObject):
             self._icon.set_state(state)
 
     def _on_icon_click(self) -> None:
-        """Single click → show quick command panel."""
-        if self._panel and self._icon:
-            self._panel.show_at(self._icon.mapToGlobal(self._icon.rect().center()))
+        """Single click → brief visual pulse on the icon (no panel).
+
+        This gives immediate feedback that the icon is alive and the
+        companion is responsive, without opening any window.
+        """
+        if self._icon:
+            # A gentle "I'm here" pulse without leaving the idle state.
+            self._icon.set_state(AgentState.LISTENING)
+            QTimer.singleShot(180, lambda: self._icon.set_state(AgentState.IDLE))
 
     def _on_icon_double_click(self) -> None:
-        """Double click → open full dashboard."""
-        self._show_dashboard()
+        """Double click → open the launcher menu at the icon position."""
+        self._show_launcher()
 
     def _on_icon_right_click(self, global_pos) -> None:
         """Right click → context menu at cursor."""
         menu = TrayMenu(self._icon)
-        menu.add_action("Open VOID", self._show_dashboard)
         menu.add_action("Quick Command", self._show_panel)
+        menu.add_action("Voice Command", self._on_voice_request)
         menu.addSeparator()
-        menu.add_action("Pause Agent", self._pause_agent)
-        menu.add_action("Resume Agent", self._resume_agent)
+        menu.add_action("Dashboard", self._show_dashboard)
         menu.addSeparator()
         menu.add_action("Settings", self._show_settings)
         menu.add_action("Hide Companion", self._hide_companion)
@@ -274,6 +298,13 @@ class CompanionApp(QObject):
 
     # ---------------------------------------------------------------- panel handlers
     def _on_panel_command(self, text: str) -> None:
+        if text == "__quick_command__":
+            self._show_panel()
+            return
+        if text == "__hide_companion__":
+            self._hide_companion()
+            return
+
         async def _send():
             try:
                 await self._api.send_command(text)
@@ -360,9 +391,23 @@ class CompanionApp(QObject):
             self._icon.hide()
             self._visible = False
 
+    # ---------------------------------------------------------------- panel / launcher
     def _show_panel(self) -> None:
-        if self._panel and self._icon:
+        if self._panel is None:
+            self._ensure_panel()
+        if self._icon:
             self._panel.show_at(self._icon.mapToGlobal(self._icon.rect().center()))
+
+    def _show_launcher(self) -> None:
+        """Show the launcher menu at the icon position.
+
+        Uses ``popup()`` rather than ``exec()`` so the call returns
+        immediately and the menu does not block the event loop.
+        """
+        launcher = self._ensure_launcher()
+        if self._icon:
+            pos = self._icon.mapToGlobal(self._icon.rect().bottomLeft())
+            launcher.popup(pos)
 
     def _check_agent_status(self) -> None:
         """Fetch and log the current agent status from the backend."""

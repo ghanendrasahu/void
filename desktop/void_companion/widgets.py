@@ -87,6 +87,8 @@ class VoidIcon(QWidget):
         self._scan_offset = 0
         self._progress = 0.0
         self._pulse_phase = 0.0
+        self._hint_phase = 0.0
+        self._hint_timer: QTimer | None = None
 
         # Single/double click handling: a single click is confirmed only if no
         # second click arrives within the debounce window.
@@ -94,7 +96,7 @@ class VoidIcon(QWidget):
         self._click_debounce_ms = 250
 
         # Tooltip
-        self.setToolTip("VOID — Autonomous Intelligence")
+        self.setToolTip("VOID — double-click to open")
 
         # Window flags: frameless, transparent, always on top, tool window
         self.setWindowFlags(
@@ -260,6 +262,28 @@ class VoidIcon(QWidget):
         self._progress_timer.setInterval(30)
         self._progress_timer.timeout.connect(self._on_progress_tick)
 
+        # Idle "peek": a slow breathing halo so the resting icon reads as
+        # alive and invites a double-click, without opening any window.
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setInterval(60)
+        self._hint_timer.timeout.connect(self._on_hint_tick)
+
+    def start_hint(self) -> None:
+        """Start the idle breathing hint (only while idle and offline-free)."""
+        if self._hint_timer is not None and not self._hint_timer.isActive():
+            self._hint_timer.start()
+
+    def stop_hint(self) -> None:
+        """Stop the idle breathing hint."""
+        if self._hint_timer is not None:
+            self._hint_timer.stop()
+        self._hint_phase = 0.0
+        self.update()
+
+    def _on_hint_tick(self) -> None:
+        self._hint_phase = (self._hint_phase + 0.035) % (2 * math.pi)
+        self.update()
+
     def _stop_timers(self) -> None:
         for timer in (
             self._pulse_timer,
@@ -304,6 +328,12 @@ class VoidIcon(QWidget):
             self._progress = 0.0
             self._progress_timer.start()
 
+        # The idle hint only makes sense when nothing else is happening.
+        if state == AgentState.IDLE:
+            self.start_hint()
+        else:
+            self.stop_hint()
+
         self.update()
 
     def state(self) -> AgentState:
@@ -319,6 +349,10 @@ class VoidIcon(QWidget):
         inner = rect.adjusted(margin, margin, -margin, -margin)
         path = QPainterPath()
         path.addRoundedRect(inner, 18, 18)
+
+        # Idle breathing halo, drawn behind the icon body.
+        if self._state == AgentState.IDLE:
+            self._paint_hint(painter, rect)
 
         # Base fill
         if self._state == AgentState.PAUSED:
@@ -378,6 +412,22 @@ class VoidIcon(QWidget):
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
+
+    def _paint_hint(self, painter: QPainter, rect: QRect) -> None:
+        """Soft breathing halo behind the resting icon.
+
+        This is the only motion the companion shows while idle, and it never
+        opens a window — it just signals that the icon is ready.
+        """
+        alpha = int(28 + 22 * (0.5 + 0.5 * math.sin(self._hint_phase)))
+        color = QColor(theme.ACCENT)
+        color.setAlpha(alpha)
+        pen = QPen(color, 2)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        inset = 1
+        painter.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset), 18, 18)
 
     def _paint_listening(self, painter: QPainter, rect: QRect) -> None:
         alpha = int(60 + 40 * abs(math.sin(self._pulse_phase)))
@@ -510,7 +560,11 @@ class VoidIcon(QWidget):
 
     def enterEvent(self, event) -> None:  # noqa: N802
         if self._settings.show_tooltip:
-            QToolTip.showText(event.globalPosition().toPoint(), "VOID — Autonomous Intelligence", self)
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                "VOID — double-click to open",
+                self,
+            )
         QApplication.instance().setOverrideCursor(Qt.CursorShape.PointingHandCursor)
         super().enterEvent(event)
 
@@ -916,6 +970,44 @@ class DashboardWindow(QDialog):
         if screen:
             geom = screen.availableGeometry()
             self.move(geom.center() - self.rect().center())
+
+
+class LauncherMenu(QMenu):
+    """Compact action launcher shown on double-click of the floating icon.
+
+    Replaces the old dashboard-first flow: the resting screen shows only the
+    icon, and a double-click reveals the handful of actions a user actually
+    reaches for.
+    """
+
+    quick_command_requested = Signal()
+    open_dashboard_requested = Signal()
+    open_settings_requested = Signal()
+    voice_requested = Signal()
+    hide_requested = Signal()
+
+    def __init__(self, settings, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._settings = settings
+        self.setStyleSheet(theme.menu_qss())
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.Popup | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self.add_action("Quick Command", self.quick_command_requested.emit)
+        self.add_action("Voice Command", self.voice_requested.emit)
+        self.addSeparator()
+        self.add_action("Dashboard", self.open_dashboard_requested.emit)
+        self.addSeparator()
+        self.add_action("Settings", self.open_settings_requested.emit)
+        self.addSeparator()
+        self.add_action("Hide Companion", self.hide_requested.emit)
+
+    def add_action(self, text: str, callback):
+        action = super().addAction(text)
+        action.triggered.connect(callback)
+        return action
 
 
 class SettingsDialog(QDialog):
