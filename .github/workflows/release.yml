@@ -29,12 +29,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # needed for tag creation
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.11"
           cache: "pip"
+
+      - name: Validate release inputs
+        shell: pwsh
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if ($env:VERSION -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid version '$env:VERSION'. Expected format: vX.Y.Z"
+            exit 1
+          }
+          Write-Host "Validated release version: $env:VERSION"
 
       - name: Install dependencies
         run: |
@@ -46,19 +58,6 @@ jobs:
           ruff check .
           ruff format --check .
           python -m pytest -p no:cacheprovider -q
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Create and push tag
-        id: tag
-        env:
-          VERSION: ${{ github.event.inputs.version }}
-        run: |
-          git tag -a "${VERSION}" -m "Release ${VERSION}"
-          git push origin "${VERSION}"
 
       - name: Build executables
         run: pyinstaller --noconfirm void.spec
@@ -74,14 +73,38 @@ jobs:
             $hash = Get-FileHash -Algorithm SHA256 $_.FullName
             Set-Content -Path "$($_.FullName).sha256" -Value $hash.Hash
           }
+          Get-ChildItem dist-release | Select-Object Name, Length
+
+      - name: Write release notes
+        shell: pwsh
+        env:
+          NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NOTES)) {
+            Set-Content -Path release-notes.md -Value "See CHANGELOG.md for details."
+          } else {
+            Set-Content -Path release-notes.md -Value $env:NOTES
+          }
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Create and push tag
+        shell: pwsh
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          git tag -a $env:VERSION -m "Release $env:VERSION"
+          git push origin $env:VERSION
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           tag_name: ${{ github.event.inputs.version }}
           name: "VOID ${{ github.event.inputs.version }}"
-          body: |
-            ${{ github.event.inputs.notes }}
+          body_path: release-notes.md
           files: |
             dist-release/*
           draft: false
