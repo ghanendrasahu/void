@@ -438,56 +438,22 @@ class VoidIcon(QWidget):
 
         margin = 2
         inner = rect.adjusted(margin + int(bob_offset), margin, -margin, -margin)
-        path = QPainterPath()
-        path.addRoundedRect(inner, 18, 18)
 
-        # Reserve room for the idle fire ring: draw the mark at ~70 % of the
-        # inner square so the ring sits outside it rather than beneath the mark.
+        # Draw ONLY the mark at ~70 % of the inner square so the idle fire ring
+        # sits outside it rather than beneath the mark silhouette.
         mark_diameter = min(inner.width(), inner.height()) * 0.7
         mark_radius = mark_diameter / 2
 
-        # Idle breathing halo + floating bob draw attention without opening anything.
+        # Idle fire ring goes down first so the mark stays on top of it.
         if self._state == AgentState.IDLE:
-            # Ring of fire goes down first so the mark stays on top of it.
             self._paint_ring_of_fire(painter, inner, mark_radius)
-            self._paint_hint(painter, rect)
 
-        # Base fill — transparent (no circle, no dark backdrop).
-        base = QColor(0, 0, 0, 0)
-        if self._state == AgentState.PAUSED:
-            base = QColor(theme.SURFACE)
-        elif self._state in (AgentState.ERROR, AgentState.FAILED):
-            base = QColor("#2a1311")
-        painter.fillPath(path, base)
-
-        # Draw ONLY the mark — no circle backdrop. Letterboxed so a non-square
-        # mark (e.g. the character portrait) is never stretched into a square.
+        # Draw ONLY the character portrait mark — no circle backdrop, no border,
+        # no glow, no hint rings. Letterboxed so a non-square mark is never
+        # stretched into a square.
         if self._logo_pixmap:
             logo_rect = self._letterboxed_logo_rect(inner.center(), mark_diameter)
             painter.drawPixmap(logo_rect.toRect(), self._logo_pixmap)
-
-        # Soft outer glow (blur-like halo) around the mark so it doesn't look cut off.
-        self._paint_outer_glow(painter, inner)
-
-        # State overlays
-        if self._state == AgentState.LISTENING:
-            self._paint_listening(painter, inner)
-        elif self._state in (AgentState.THINKING, AgentState.PLANNING):
-            self._paint_thinking(painter, inner)
-        elif self._state == AgentState.OBSERVING:
-            self._paint_observing(painter, inner)
-        elif self._state in (AgentState.EXECUTING, AgentState.VERIFYING):
-            self._paint_executing(painter, inner)
-        elif self._state == AgentState.AWAITING_APPROVAL:
-            self._paint_awaiting_approval(painter, inner)
-        elif self._state == AgentState.COMPLETED:
-            self._paint_completed(painter, inner)
-        elif self._state in (AgentState.ERROR, AgentState.FAILED):
-            self._paint_error(painter, inner)
-        elif self._state == AgentState.PAUSED:
-            self._paint_paused(painter, inner)
-
-        # No border — clean floating mark with optional outer glow only.
 
     def _letterboxed_logo_rect(self, center: QPoint, diameter: float) -> QRectF:
         """Centered letterboxed rect that preserves the mark's aspect ratio.
@@ -513,28 +479,6 @@ class VoidIcon(QWidget):
             w,
             h,
         )
-
-    def _paint_outer_glow(self, painter: QPainter, rect: QRect) -> None:
-        """Soft glow ring around the mark — like a subtle blur glow.
-
-        Draws several thin concentric rings with fading alpha so the V mark
-        reads as a soft glowing shape instead of a hard-edged sticker.
-        """
-        glow_phase = (math.sin(self._hint_phase) + 1) / 2  # 0..1 breathe
-        center = rect.center()
-        radius = min(rect.width(), rect.height()) // 2
-        for frac in (0.62, 0.78, 0.94):
-            alpha = int(14 * frac * glow_phase)
-            if alpha <= 0:
-                continue
-            color = QColor(theme.ACCENT)
-            color.setAlpha(alpha)
-            pen = QPen(color, 1)
-            pen.setCosmetic(True)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            r = int(radius * frac)
-            painter.drawEllipse(center, r, r)
 
     def _paint_ring_of_fire(self, painter: QPainter, rect: QRect, mark_radius: float) -> None:
         """Rotating ember ring hugging the mark, drawn beneath it.
@@ -569,22 +513,6 @@ class VoidIcon(QWidget):
             painter.setBrush(QBrush(color))
             core = size * (0.7 + 0.6 * flicker)
             painter.drawEllipse(QRectF(x - core, y - core, core * 2, core * 2))
-
-    def _paint_hint(self, painter: QPainter, rect: QRect) -> None:
-        """Soft breathing halo behind the resting icon.
-
-        This is the only motion the companion shows while idle, and it never
-        opens a window — it just signals that the icon is ready.
-        """
-        alpha = int(28 + 22 * (0.5 + 0.5 * math.sin(self._hint_phase)))
-        color = QColor(theme.ACCENT)
-        color.setAlpha(alpha)
-        pen = QPen(color, 2)
-        pen.setCosmetic(True)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        inset = 1
-        painter.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset), 18, 18)
 
     def _paint_listening(self, painter: QPainter, rect: QRect) -> None:
         alpha = int(60 + 40 * abs(math.sin(self._pulse_phase)))
