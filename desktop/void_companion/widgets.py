@@ -88,7 +88,10 @@ class VoidIcon(QWidget):
         self._progress = 0.0
         self._pulse_phase = 0.0
         self._hint_phase = 0.0
+        self._bob_offset = 0.0
+        self._bob_phase = 0.0
         self._hint_timer: QTimer | None = None
+        self._bob_timer: QTimer | None = None
 
         # Single/double click handling: a single click is confirmed only if no
         # second click arrives within the debounce window.
@@ -110,12 +113,15 @@ class VoidIcon(QWidget):
         self.setMouseTracking(True)
         self.setFixedSize(settings.icon_size, settings.icon_size)
 
-        # Shadow effect for depth
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(16)
-        shadow.setOffset(0, 2)
-        shadow.setColor(QColor(0, 0, 0, 140))
-        self.setGraphicsEffect(shadow)
+        # Shadow effect for depth — only applied when not using translucent
+        # background mode, because QGraphicsDropShadowEffect breaks
+        # UpdateLayeredWindowIndirect on Windows.
+        if not self.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+            shadow = QGraphicsDropShadowEffect(self)
+            shadow.setBlurRadius(16)
+            shadow.setOffset(0, 2)
+            shadow.setColor(QColor(0, 0, 0, 140))
+            self.setGraphicsEffect(shadow)
 
         self._load_logo()
         self._setup_animations()
@@ -268,20 +274,45 @@ class VoidIcon(QWidget):
         self._hint_timer.setInterval(60)
         self._hint_timer.timeout.connect(self._on_hint_tick)
 
+        # Floating bob timer — moves the icon up and down slightly so it
+        # feels alive while resting on the desktop.
+        self._bob_timer = QTimer(self)
+        self._bob_timer.setInterval(30)
+        self._bob_timer.timeout.connect(self._on_bob_tick)
+
     def start_hint(self) -> None:
         """Start the idle breathing hint (only while idle and offline-free)."""
         if self._hint_timer is not None and not self._hint_timer.isActive():
             self._hint_timer.start()
+        self.start_bob()
 
     def stop_hint(self) -> None:
         """Stop the idle breathing hint."""
         if self._hint_timer is not None:
             self._hint_timer.stop()
+        self.stop_bob()
         self._hint_phase = 0.0
+        self._bob_offset = 0.0
         self.update()
+
+    def start_bob(self) -> None:
+        """Start the idle up/down bobbing animation."""
+        if self._bob_timer is not None and not self._bob_timer.isActive():
+            self._bob_timer.start()
+
+    def stop_bob(self) -> None:
+        """Stop the idle bobbing animation."""
+        if self._bob_timer is not None:
+            self._bob_timer.stop()
 
     def _on_hint_tick(self) -> None:
         self._hint_phase = (self._hint_phase + 0.035) % (2 * math.pi)
+        self.update()
+
+    def _on_bob_tick(self) -> None:
+        """Sine-wave up/down bobbing for the idle floating icon."""
+        self._bob_phase = (getattr(self, "_bob_phase", 0.0) + 0.025) % (2 * math.pi)
+        self._bob_offset = 4 * math.sin(self._bob_phase)
         self.update()
 
     def _stop_timers(self) -> None:
@@ -290,6 +321,7 @@ class VoidIcon(QWidget):
             self._ring_timer,
             self._scan_timer,
             self._progress_timer,
+            self._bob_timer,
         ):
             if timer is not None:
                 timer.stop()
@@ -345,38 +377,29 @@ class VoidIcon(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect()
 
+        # Floating bob offset — only while idle, so the icon feels alive.
+        bob_offset = self._bob_offset if self._state == AgentState.IDLE else 0
+
         margin = 2
-        inner = rect.adjusted(margin, margin, -margin, -margin)
+        inner = rect.adjusted(margin + int(bob_offset), margin, -margin, -margin)
         path = QPainterPath()
         path.addRoundedRect(inner, 18, 18)
 
-        # Idle breathing halo, drawn behind the icon body.
+        # Idle breathing halo + floating bob draw attention without opening anything.
         if self._state == AgentState.IDLE:
             self._paint_hint(painter, rect)
 
-        # Base fill
+        # Base fill — transparent (no circle, no dark backdrop).
+        base = QColor(0, 0, 0, 0)
         if self._state == AgentState.PAUSED:
             base = QColor(theme.SURFACE)
         elif self._state in (AgentState.ERROR, AgentState.FAILED):
             base = QColor("#2a1311")
-        else:
-            base = QColor(theme.BG)
         painter.fillPath(path, base)
 
-        # Draw logo backdrop (dark circle for contrast)
+        # Draw ONLY the V mark — no circle backdrop.
         if self._logo_pixmap:
-            backdrop_size = min(inner.width(), inner.height()) - 6
-            backdrop_rect = QRectF(
-                inner.center().x() - backdrop_size / 2,
-                inner.center().y() - backdrop_size / 2,
-                backdrop_size,
-                backdrop_size,
-            )
-            painter.setBrush(QBrush(QColor(theme.SURFACE)))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(backdrop_rect)
-
-            logo_size = min(inner.width(), inner.height()) - 10
+            logo_size = min(inner.width(), inner.height()) - 12
             logo_rect = QRect(
                 inner.center().x() - logo_size // 2,
                 inner.center().y() - logo_size // 2,
@@ -384,6 +407,9 @@ class VoidIcon(QWidget):
                 logo_size,
             )
             painter.drawPixmap(logo_rect, self._logo_pixmap)
+
+        # Soft outer glow (blur-like halo) around the mark so it doesn't look cut off.
+        self._paint_outer_glow(painter, inner)
 
         # State overlays
         if self._state == AgentState.LISTENING:
@@ -412,6 +438,28 @@ class VoidIcon(QWidget):
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
+
+    def _paint_outer_glow(self, painter: QPainter, rect: QRect) -> None:
+        """Soft glow ring around the mark — like a subtle blur glow.
+
+        Draws several thin concentric rings with fading alpha so the V mark
+        reads as a soft glowing shape instead of a hard-edged sticker.
+        """
+        glow_phase = (math.sin(self._hint_phase) + 1) / 2  # 0..1 breathe
+        center = rect.center()
+        radius = min(rect.width(), rect.height()) // 2
+        for frac in (0.62, 0.78, 0.94):
+            alpha = int(14 * frac * glow_phase)
+            if alpha <= 0:
+                continue
+            color = QColor(theme.ACCENT)
+            color.setAlpha(alpha)
+            pen = QPen(color, 1)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            r = int(radius * frac)
+            painter.drawEllipse(center, r, r)
 
     def _paint_hint(self, painter: QPainter, rect: QRect) -> None:
         """Soft breathing halo behind the resting icon.
