@@ -26,12 +26,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # needed for tag creation
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.11"
           cache: "pip"
@@ -64,18 +64,19 @@ jobs:
         run: pyinstaller --noconfirm void.spec
 
       - name: Prepare release artifacts
+        shell: pwsh
         run: |
-          mkdir -p dist-release
-          cp dist/void-backend.exe dist-release/
-          cp dist/void-companion.exe dist-release/
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item dist/void-backend.exe dist-release/
+          Copy-Item dist/void-companion.exe dist-release/
           # Create SHA256 checksums
-          cd dist-release
-          for f in *.exe; do
-            sha256sum "$f" > "$f.sha256"
-          done
+          Get-ChildItem dist-release/*.exe | ForEach-Object {
+            $hash = Get-FileHash -Algorithm SHA256 $_.FullName
+            Set-Content -Path "$($_.FullName).sha256" -Value $hash.Hash
+          }
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           tag_name: ${{ github.event.inputs.version }}
           name: "VOID ${{ github.event.inputs.version }}"

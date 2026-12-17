@@ -196,10 +196,10 @@ class ScreenAnalyzer:
 
         prev_array = self._previous_frames[monitor_index]
         diff = cv2.absdiff(current_array, prev_array)
-        change_ratio = np.count_nonzero(diff > 30) / diff.size
+        change_ratio = float(np.count_nonzero(diff > 30) / diff.size)
 
         self._previous_frames[monitor_index] = current_array
-        return change_ratio > threshold, change_ratio
+        return bool(change_ratio > threshold), change_ratio
 
     @property
     def ocr_available(self) -> bool:

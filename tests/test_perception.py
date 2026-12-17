@@ -46,6 +46,27 @@ class TestScreenAnalyzer:
         assert changed is True
         assert ratio > 0.5
 
+    def test_detect_changes_returns_plain_python_bool_and_float(self):
+        """Regression: numpy >= 2.3 returns numpy scalars from count_nonzero.
+
+        ``np.count_nonzero(arr)`` with ``axis=None`` started returning a NumPy
+        scalar instead of a Python ``int`` in NumPy 2.3. That made the
+        ``ratio > threshold`` comparison yield ``np.bool_`` instead of
+        ``bool``, so callers asserting ``changed is True`` / ``is False``
+        failed. The public contract of ``detect_changes`` is plain Python
+        scalars.
+        """
+        analyzer = ScreenAnalyzer()
+        analyzer.detect_changes(_solid_image((0, 0, 0)), monitor_index=0)
+
+        changed, ratio = analyzer.detect_changes(_solid_image((0, 0, 0)), monitor_index=0)
+        assert type(changed) is bool
+        assert type(ratio) is float
+
+        changed, ratio = analyzer.detect_changes(_solid_image((255, 255, 255)), monitor_index=0)
+        assert type(changed) is bool
+        assert type(ratio) is float
+
     def test_extract_text_ocr_returns_empty_without_ocr_engine(self):
         analyzer = ScreenAnalyzer()
         result = analyzer.extract_text_ocr(_solid_image((255, 255, 255)))
