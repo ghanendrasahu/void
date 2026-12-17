@@ -67,6 +67,45 @@ class AgentState(StrEnum):
         return self.value.replace("_", " ").capitalize()
 
 
+# Ring-of-fire embers for the idle state. Each entry is
+# (angle offset in radians, radial offset in px, ember size in px,
+#  flicker phase, heat). Fixed values keep the ring organic yet deterministic
+# across repaints.
+_FIRE_PARTICLES: tuple[tuple[float, float, float, float, float], ...] = tuple(
+    (
+        i * (2 * math.pi / 14),
+        (i % 5) - 2.0,
+        1.2 + (i * 3) % 4 * 0.5,
+        (i * 0.9) % (2 * math.pi),
+        0.15 + (i * 5) % 7 * 0.12,
+    )
+    for i in range(14)
+)
+
+# Fire palette, from a dying ember to the white-hot core.
+_FIRE_PALETTE = (
+    QColor(140, 16, 8),
+    QColor(214, 58, 10),
+    QColor(255, 138, 18),
+    QColor(255, 208, 64),
+    QColor(255, 252, 230),
+)
+
+
+def _fire_color(heat: float) -> QColor:
+    """Interpolate the fire palette: 0 = deep red, 1 = white hot."""
+    heat = max(0.0, min(1.0, heat))
+    scaled = heat * (len(_FIRE_PALETTE) - 1)
+    index = min(int(scaled), len(_FIRE_PALETTE) - 2)
+    frac = scaled - index
+    low, high = _FIRE_PALETTE[index], _FIRE_PALETTE[index + 1]
+    return QColor(
+        round(low.red() + (high.red() - low.red()) * frac),
+        round(low.green() + (high.green() - low.green()) * frac),
+        round(low.blue() + (high.blue() - low.blue()) * frac),
+    )
+
+
 class VoidIcon(QWidget):
     """Floating VOID icon with state animations and drag handling."""
 
@@ -174,6 +213,20 @@ class VoidIcon(QWidget):
                     )
                     return
 
+        # User-provided character portrait mark (transparent, tightly cropped).
+        # This is the primary floating icon; the ring of fire renders beneath it.
+        custom = Path(__file__).parent / "assets" / "void_logo_custom.png"
+        if custom.is_file():
+            pix = QPixmap(str(custom))
+            if not pix.isNull():
+                self._logo_pixmap = pix.scaled(
+                    size,
+                    size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                return
+
         # Fallback to bundled SVG asset
         try:
             from importlib.resources import files
@@ -270,8 +323,10 @@ class VoidIcon(QWidget):
 
         # Idle "peek": a slow breathing halo so the resting icon reads as
         # alive and invites a double-click, without opening any window.
+        # 30 ms (~33 fps) is visually identical to 16 ms for the ember ring but
+        # cuts idle repaints by more than half for a companion that idles all day.
         self._hint_timer = QTimer(self)
-        self._hint_timer.setInterval(60)
+        self._hint_timer.setInterval(30)
         self._hint_timer.timeout.connect(self._on_hint_tick)
 
         # Floating bob timer — moves the icon up and down slightly so it
@@ -306,7 +361,8 @@ class VoidIcon(QWidget):
             self._bob_timer.stop()
 
     def _on_hint_tick(self) -> None:
-        self._hint_phase = (self._hint_phase + 0.035) % (2 * math.pi)
+        # 0.035 per 60 ms, retimed to the 16 ms idle timer.
+        self._hint_phase = (self._hint_phase + 0.0093) % (2 * math.pi)
         self.update()
 
     def _on_bob_tick(self) -> None:
@@ -385,8 +441,15 @@ class VoidIcon(QWidget):
         path = QPainterPath()
         path.addRoundedRect(inner, 18, 18)
 
+        # Reserve room for the idle fire ring: draw the mark at ~70 % of the
+        # inner square so the ring sits outside it rather than beneath the mark.
+        mark_diameter = min(inner.width(), inner.height()) * 0.7
+        mark_radius = mark_diameter / 2
+
         # Idle breathing halo + floating bob draw attention without opening anything.
         if self._state == AgentState.IDLE:
+            # Ring of fire goes down first so the mark stays on top of it.
+            self._paint_ring_of_fire(painter, inner, mark_radius)
             self._paint_hint(painter, rect)
 
         # Base fill — transparent (no circle, no dark backdrop).
@@ -397,16 +460,11 @@ class VoidIcon(QWidget):
             base = QColor("#2a1311")
         painter.fillPath(path, base)
 
-        # Draw ONLY the V mark — no circle backdrop.
+        # Draw ONLY the mark — no circle backdrop. Letterboxed so a non-square
+        # mark (e.g. the character portrait) is never stretched into a square.
         if self._logo_pixmap:
-            logo_size = min(inner.width(), inner.height()) - 12
-            logo_rect = QRect(
-                inner.center().x() - logo_size // 2,
-                inner.center().y() - logo_size // 2,
-                logo_size,
-                logo_size,
-            )
-            painter.drawPixmap(logo_rect, self._logo_pixmap)
+            logo_rect = self._letterboxed_logo_rect(inner.center(), mark_diameter)
+            painter.drawPixmap(logo_rect.toRect(), self._logo_pixmap)
 
         # Soft outer glow (blur-like halo) around the mark so it doesn't look cut off.
         self._paint_outer_glow(painter, inner)
@@ -431,6 +489,31 @@ class VoidIcon(QWidget):
 
         # No border — clean floating mark with optional outer glow only.
 
+    def _letterboxed_logo_rect(self, center: QPoint, diameter: float) -> QRectF:
+        """Centered letterboxed rect that preserves the mark's aspect ratio.
+
+        Draws the mark at `diameter` on its longest axis and scales the other
+        axis proportionally, so a non-square mark (e.g. the character portrait)
+        is never stretched into a square.
+        """
+        if not self._logo_pixmap:
+            return QRectF(0, 0, 0, 0)
+        pm = self._logo_pixmap
+        pm_w = float(pm.width())
+        pm_h = float(pm.height())
+        if pm_w >= pm_h:
+            w = diameter
+            h = diameter * pm_h / pm_w
+        else:
+            h = diameter
+            w = diameter * pm_w / pm_h
+        return QRectF(
+            center.x() - w / 2,
+            center.y() - h / 2,
+            w,
+            h,
+        )
+
     def _paint_outer_glow(self, painter: QPainter, rect: QRect) -> None:
         """Soft glow ring around the mark — like a subtle blur glow.
 
@@ -452,6 +535,40 @@ class VoidIcon(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             r = int(radius * frac)
             painter.drawEllipse(center, r, r)
+
+    def _paint_ring_of_fire(self, painter: QPainter, rect: QRect, mark_radius: float) -> None:
+        """Rotating ember ring hugging the mark, drawn beneath it.
+
+        The ring sits *outside* the mark (radius = mark_radius + padding), so
+        it renders beneath the visible mark silhouette instead of inside it.
+        Each ember has its own angle, radius, size, heat and flicker phase, so
+        the ring reads as fire rather than a stamped dot pattern. The whole
+        ring rotates slowly with the idle phase, while individual embers pulse
+        faster than the rotation for an organic shimmer.
+        """
+        center = rect.center()
+        # Clamp against the true edge distance of the paint area so embers at
+        # bob extremes never clip the window border.
+        half = min(rect.width(), rect.height()) / 2
+        ring_radius = min(mark_radius + 12, half - 8)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for angle, radial, size, phase, heat in _FIRE_PARTICLES:
+            theta = angle + self._hint_phase * 2.5
+            flicker = 0.5 + 0.5 * math.sin(self._hint_phase * 12 + phase)
+            radius = ring_radius + radial
+            x = center.x() + radius * math.cos(theta)
+            y = center.y() + radius * math.sin(theta)
+            color = _fire_color(heat + 0.35 * flicker)
+            # Soft halo first, then the hot core, so each ember reads as flame.
+            halo = QColor(color)
+            halo.setAlpha(int(40 + 70 * flicker))
+            painter.setBrush(QBrush(halo))
+            glow = size * (1.4 + 0.6 * flicker)
+            painter.drawEllipse(QRectF(x - glow, y - glow, glow * 2, glow * 2))
+            color.setAlpha(int(90 + 140 * flicker))
+            painter.setBrush(QBrush(color))
+            core = size * (0.7 + 0.6 * flicker)
+            painter.drawEllipse(QRectF(x - core, y - core, core * 2, core * 2))
 
     def _paint_hint(self, painter: QPainter, rect: QRect) -> None:
         """Soft breathing halo behind the resting icon.
