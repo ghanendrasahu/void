@@ -76,12 +76,20 @@ class TestExecutor:
         assert result.ok is False
         assert "task executor" in result.summary.lower()
 
-    def test_local_executor_open_notepad(self):
+    def test_local_executor_open_notepad(self, monkeypatch):
         exec_ = build_executor("local")
+        launched: list[tuple[str, list[str]]] = []
+        monkeypatch.setattr(
+            exec_,
+            "_launch",
+            lambda executable, args=None: launched.append((executable, list(args or []))),
+        )
         result = exec_.execute("open notepad")
-        # Notepad launch is asynchronous; we just check the executor recognizes it
+        # The executor resolves the app and delegates to the injectable launcher.
         assert result.ok is True
         assert "notepad" in result.summary.lower()
+        assert launched
+        assert launched[0][0].lower().endswith("notepad.exe")
 
     def test_local_executor_unknown(self):
         exec_ = build_executor("local")
