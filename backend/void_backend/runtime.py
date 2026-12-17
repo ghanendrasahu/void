@@ -26,6 +26,7 @@ from .models import AgentState, TaskStatus, VoiceStatusOut
 from .permissions import PermissionPolicy
 from .storage import Storage, utc_now
 from .tools import ToolLoop
+from .voice import tts_available
 
 logger = logging.getLogger("void.runtime")
 
@@ -374,7 +375,12 @@ class AgentRuntime:
             except ImportError:
                 available = False
                 detail = "faster-whisper is not installed (pip install 'void-desktop[voice]')"
-        return VoiceStatusOut(available=available, model=self.settings.whisper_model, detail=detail)
+        return VoiceStatusOut(
+            available=available,
+            model=self.settings.whisper_model,
+            detail=detail,
+            tts_available=bool(self.settings.voice_enabled and tts_available()),
+        )
 
     async def transcribe_audio(self, audio_bytes: bytes, content_type: str) -> str:
         """Transcribe an audio clip using faster-whisper when installed."""

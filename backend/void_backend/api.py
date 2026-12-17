@@ -49,6 +49,8 @@ from .models import (
     ProfileUpsert,
     ProviderUpsert,
     ScreenshotRequest,
+    SpeakOut,
+    SpeakRequest,
     StatusOut,
     TaskOut,
     TaskStepOut,
@@ -773,6 +775,35 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return TranscribeOut(text=text, model=rt.settings.whisper_model)
+
+    def _voice_service(request: Request) -> Any:
+        service = getattr(request.app.state, "voice", None)
+        if service is None:
+            from .voice import VoiceService
+
+            service = VoiceService()
+            request.app.state.voice = service
+        return service
+
+    @app.post("/api/v1/voice/speak", response_model=SpeakOut)
+    async def voice_speak(payload: SpeakRequest, request: Request) -> SpeakOut:
+        rt = _rt(request)
+        if not rt.settings.voice_enabled:
+            raise HTTPException(status_code=400, detail="Voice is disabled in this build")
+        service = _voice_service(request)
+        if not service.tts_available:
+            raise HTTPException(
+                status_code=503,
+                detail="Text-to-speech is not installed (pip install 'void-desktop[voice]')",
+            )
+        try:
+            await asyncio.to_thread(service.speak, payload.text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - TTS driver errors become 503
+            logger.warning("Text-to-speech failed: %s", exc)
+            raise HTTPException(status_code=503, detail="Text-to-speech failed") from exc
+        return SpeakOut(ok=True, engine=getattr(service, "engine_name", "pyttsx3"))
 
     # ------------------------------------------------------------------ vision
     def _vision(request: Request) -> Any:

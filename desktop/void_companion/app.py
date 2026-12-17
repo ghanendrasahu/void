@@ -440,6 +440,8 @@ class CompanionApp(QObject):
 
             # Show the completion check briefly once, not on every poll.
             if state == AgentState.COMPLETED and self._last_state != AgentState.COMPLETED:
+                if self._settings.speak_responses:
+                    self._speak_completion(data)
                 if self._completion_timer:
                     self._completion_timer.stop()
                 self._completion_timer = QTimer(self._icon)
@@ -465,6 +467,24 @@ class CompanionApp(QObject):
         # Update dashboard
         if self._dashboard:
             self._dashboard.update_status(data)
+
+    def _speak_completion(self, data: dict) -> None:
+        """Read the latest completed task summary aloud through the backend."""
+        recent = data.get("recent_tasks") or []
+        summary = ""
+        if recent and isinstance(recent[0], dict):
+            summary = str(recent[0].get("summary") or recent[0].get("text") or "").strip()
+        if not summary:
+            summary = "Task completed"
+
+        async def _speak() -> None:
+            try:
+                await self._api.speak(summary[:2000])
+            except Exception as exc:  # noqa: BLE001 - TTS failures are non-fatal
+                logger.debug("Text-to-speech request failed: %s", exc)
+
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_speak())
 
 
 def main() -> int:

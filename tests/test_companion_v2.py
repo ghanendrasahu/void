@@ -276,6 +276,17 @@ class TestSettingsDialogV2:
         assert states == [False]
         dialog.close()
 
+    def test_speak_responses_toggle_updates_settings(self, settings):
+        dialog = SettingsDialog(settings)
+        states: list[bool] = []
+        dialog.speak_responses_changed.connect(states.append)
+        assert settings.speak_responses is False
+        dialog._speak.setChecked(True)
+        assert settings.speak_responses is True
+        assert dialog._speak.text() == "Speak Replies: ON"
+        assert states == [True]
+        dialog.close()
+
 
 class TestCompanionAppV2:
     def test_status_update_propagates_to_icon_panel_and_dashboard(self, settings):
@@ -336,6 +347,52 @@ class TestCompanionAppV2:
             assert companion._last_status is None or isinstance(companion._last_status, dict)
         finally:
             companion.shutdown()
+
+    def test_completion_speaks_summary_when_enabled(self, settings):
+        companion = CompanionApp(settings)
+        companion._icon = VoidIcon(settings)
+        companion._panel = QuickCommandPanel(settings)
+        companion._settings.speak_responses = True
+        spoken: list[str] = []
+        done = threading.Event()
+
+        async def fake_speak(text):
+            spoken.append(text)
+            done.set()
+            return {"ok": True}
+
+        companion._api.speak = AsyncMock(side_effect=fake_speak)  # type: ignore[method-assign]
+        companion._start_background_loop()
+        try:
+            companion._on_status_updated(
+                {
+                    "state": "completed",
+                    "current_task": None,
+                    "recent_tasks": [{"id": "t1", "text": "open notepad", "summary": "Opened notepad."}],
+                }
+            )
+            assert done.wait(timeout=5.0)
+            assert spoken == ["Opened notepad."]
+        finally:
+            companion.shutdown()
+            companion._icon.close()
+            companion._panel.close()
+
+    def test_completion_silent_when_disabled(self, settings):
+        companion = CompanionApp(settings)
+        companion._icon = VoidIcon(settings)
+        companion._panel = QuickCommandPanel(settings)
+        companion._api.speak = AsyncMock()  # type: ignore[method-assign]
+        companion._on_status_updated(
+            {
+                "state": "completed",
+                "current_task": None,
+                "recent_tasks": [{"id": "t1", "text": "open notepad", "summary": "Opened."}],
+            }
+        )
+        companion._api.speak.assert_not_called()
+        companion._icon.close()
+        companion._panel.close()
 
     def test_approval_calls_api(self, settings):
         companion = CompanionApp(settings)

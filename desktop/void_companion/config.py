@@ -49,6 +49,7 @@ class CompanionSettings:
     auto_start: bool = False
     theme: str = "dark"
     completion_display_seconds: float = 2.0
+    speak_responses: bool = False
     # Optional explicit token; when empty the backend token file / env is used.
     api_token: str = ""
     # Reserved for future logo asset
@@ -88,6 +89,7 @@ class CompanionSettings:
             "auto_start": self.auto_start,
             "theme": self.theme,
             "completion_display_seconds": self.completion_display_seconds,
+            "speak_responses": self.speak_responses,
             "logo_path": self.logo_path,
         }
         with path.open("w", encoding="utf-8") as f:

@@ -118,6 +118,9 @@ class VoidApiClient:
         resp = await self._client.post("/api/v1/voice/transcribe", content=audio_bytes, headers=headers)
         return self._handle(resp)
 
+    async def speak(self, text: str) -> dict[str, Any]:
+        return await self._post("/api/v1/voice/speak", {"text": text})
+
     # ------------------------------------------------------------------ websocket
     def ws_url(self) -> str:
         """Build the authenticated WebSocket URL for the status stream."""

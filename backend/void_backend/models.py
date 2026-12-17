@@ -125,11 +125,21 @@ class VoiceStatusOut(BaseModel):
     available: bool
     model: str
     detail: str | None = None
+    tts_available: bool = False
 
 
 class TranscribeOut(BaseModel):
     text: str
     model: str
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class SpeakOut(BaseModel):
+    ok: bool = True
+    engine: str = "pyttsx3"
 
 
 class HealthOut(BaseModel):

@@ -919,6 +919,7 @@ class SettingsDialog(QDialog):
 
     icon_size_changed = Signal(int)
     always_on_top_changed = Signal(bool)
+    speak_responses_changed = Signal(bool)
     api_url_changed = Signal(str)
 
     def __init__(self, settings, parent: QWidget | None = None):
@@ -969,6 +970,15 @@ class SettingsDialog(QDialog):
         self._tooltip.setCursor(Qt.CursorShape.PointingHandCursor)
         self._tooltip.toggled.connect(self._on_tooltip)
         inner.addWidget(self._tooltip)
+
+        # Speak replies
+        self._speak = QPushButton("Speak Replies: ON" if settings.speak_responses else "Speak Replies: OFF")
+        self._speak.setObjectName("settingsToggle")
+        self._speak.setCheckable(True)
+        self._speak.setChecked(settings.speak_responses)
+        self._speak.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._speak.toggled.connect(self._on_speak_responses)
+        inner.addWidget(self._speak)
 
         # Icon size
         size_row = QHBoxLayout()
@@ -1044,6 +1054,12 @@ class SettingsDialog(QDialog):
         self._settings.show_tooltip = checked
         self._settings.save()
         self._tooltip.setText("Tooltip: ON" if checked else "Tooltip: OFF")
+
+    def _on_speak_responses(self, checked: bool) -> None:
+        self._settings.speak_responses = checked
+        self._settings.save()
+        self._speak.setText("Speak Replies: ON" if checked else "Speak Replies: OFF")
+        self.speak_responses_changed.emit(checked)
 
     def _adjust_size(self, delta: int) -> None:
         new_size = max(64, min(256, self._settings.icon_size + delta))
