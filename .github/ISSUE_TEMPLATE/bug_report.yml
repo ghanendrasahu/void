@@ -1,0 +1,88 @@
+name: Bug Report
+description: Report a bug or unexpected behavior
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the details below.
+  - type: input
+    id: version
+    attributes:
+      label: VOID Version
+      description: The version/commit you are running (e.g., `v2.0.0` or `259fc1f`)
+      placeholder: v2.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Backend (FastAPI service)
+        - Companion (PySide6 UI)
+        - Intelligence/Router
+        - Automation/Tools
+        - Vision/OCR
+        - Voice/TTS
+        - Memory/Storage
+        - Security/Auth
+        - Packaging/Install
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened? What did you expect?
+      placeholder: |
+        When I run `void-backend` and send a task to `list_windows`...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to trigger the bug
+      placeholder: |
+        1. Start backend: `python -m void_backend`
+        2. POST /api/v1/command with text="use list_windows tool"
+        3. Observe error
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, hardware, optional extras installed
+      placeholder: |
+        - OS: Windows 11 23H2
+        - Python: 3.11.9
+        - Hardware: i3-1115G4 / 8 GB RAM
+        - Extras: vision, ocr, voice
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Messages
+      description: Paste any error output, stack traces, or backend logs
+      render: text
+      placeholder: |
+        Traceback (most recent call last):
+          ...
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I have searched existing issues for duplicates
+          required: true
+        - label: I have tested on the latest `main` branch
+          required: true
+        - label: This is not a configuration issue (missing API key, etc.)
+          required: false

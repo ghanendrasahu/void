@@ -1,0 +1,58 @@
+name: Feature Request
+description: Suggest a new capability or improvement
+title: "[FEATURE] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting a feature! Please describe what you'd like to see.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Model routing / provider support
+        - Computer control tools
+        - Vision / OCR / screen analysis
+        - Voice (STT / TTS)
+        - Memory / task engine
+        - Companion UI / UX
+        - Security / permissions
+        - Packaging / distribution
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What problem does this solve? Why is it needed?
+      placeholder: |
+        Currently, VOID cannot...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: How should it work? Any specific APIs, models, or approaches?
+      placeholder: |
+        Add a new tool...
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any other approaches you've thought of?
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Screenshots, mockups, related issues, etc.
+    validations:
+      required: false
