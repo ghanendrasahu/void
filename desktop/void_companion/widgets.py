@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
 from pathlib import Path
 
@@ -33,23 +34,36 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
+    QSpinBox,
     QToolTip,
     QVBoxLayout,
     QWidget,
 )
+
+from . import theme
+from .config import resolve_api_token
 
 
 class AgentState(StrEnum):
     IDLE = "idle"
     LISTENING = "listening"
     THINKING = "thinking"
+    PLANNING = "planning"
     OBSERVING = "observing"
     EXECUTING = "executing"
+    VERIFYING = "verifying"
+    AWAITING_APPROVAL = "awaiting_approval"
     COMPLETED = "completed"
+    FAILED = "failed"
     ERROR = "error"
     PAUSED = "paused"
+
+    @property
+    def label(self) -> str:
+        return self.value.replace("_", " ").capitalize()
 
 
 class VoidIcon(QWidget):
@@ -71,6 +85,7 @@ class VoidIcon(QWidget):
         self._ring_angle = 0
         self._scan_offset = 0
         self._progress = 0.0
+        self._pulse_phase = 0.0
 
         # Single/double click handling: a single click is confirmed only if no
         # second click arrives within the debounce window.
@@ -94,16 +109,40 @@ class VoidIcon(QWidget):
 
         # Shadow effect for depth
         shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(18)
-        shadow.setOffset(0, 3)
-        shadow.setColor(QColor(0, 0, 0, 160))
+        shadow.setBlurRadius(16)
+        shadow.setOffset(0, 2)
+        shadow.setColor(QColor(0, 0, 0, 140))
         self.setGraphicsEffect(shadow)
 
         self._load_logo()
         self._setup_animations()
 
+    # ------------------------------------------------------------------ scale
+    def set_icon_size(self, size: int) -> None:
+        """Resize the icon live and re-render the logo at the new size."""
+        clamped = max(64, min(256, int(size)))
+        if clamped == self.width() and clamped == self.height():
+            self._settings.icon_size = clamped
+            return
+        self._settings.icon_size = clamped
+        self.setFixedSize(clamped, clamped)
+        self._load_logo()
+        self.update()
+
+    def apply_always_on_top(self, enabled: bool) -> None:
+        """Toggle the stay-on-top window flag without losing visibility."""
+        has_flag = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if has_flag == bool(enabled):
+            return
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(enabled))
+        if was_visible:
+            self.show()
+
     def _load_logo(self) -> None:
         size = self._settings.icon_size
+        self._logo_renderer = None
+        self._logo_pixmap = None
         # Try official logo first
         if self._settings.logo_path:
             path = self._settings.logo_path
@@ -184,17 +223,17 @@ class VoidIcon(QWidget):
         center = QPoint(size // 2, size // 2)
         radius = size // 2 - 2
         # Outer ring
-        pen = QPen(QColor("#8b0000"), 3)
+        pen = QPen(QColor(theme.ACCENT), 3)
         painter.setPen(pen)
         painter.drawEllipse(center, radius, radius)
         # Inner fill
-        painter.setBrush(QBrush(QColor("#0a0303")))
+        painter.setBrush(QBrush(QColor(theme.SURFACE)))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(center, radius - 2, radius - 2)
         # Text
         font = QFont("Segoe UI", max(12, size // 3), QFont.Weight.Bold)
         painter.setFont(font)
-        painter.setPen(QColor("#cc1100"))
+        painter.setPen(QColor(theme.ACCENT_TEXT))
         painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "VOID")
         painter.end()
         return pix
@@ -205,7 +244,7 @@ class VoidIcon(QWidget):
         self._pulse_timer.setInterval(50)
         self._pulse_timer.timeout.connect(self._on_pulse_tick)
 
-        # Ring animation for thinking
+        # Ring animation for thinking / planning
         self._ring_timer = QTimer(self)
         self._ring_timer.setInterval(30)
         self._ring_timer.timeout.connect(self._on_ring_tick)
@@ -215,13 +254,23 @@ class VoidIcon(QWidget):
         self._scan_timer.setInterval(40)
         self._scan_timer.timeout.connect(self._on_scan_tick)
 
-        # Progress animation for executing
+        # Progress animation for executing / verifying
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(30)
         self._progress_timer.timeout.connect(self._on_progress_tick)
 
+    def _stop_timers(self) -> None:
+        for timer in (
+            self._pulse_timer,
+            self._ring_timer,
+            self._scan_timer,
+            self._progress_timer,
+        ):
+            if timer is not None:
+                timer.stop()
+
     def _on_pulse_tick(self) -> None:
-        self._pulse_phase = (getattr(self, "_pulse_phase", 0) + 0.08) % (2 * 3.14159)
+        self._pulse_phase = (self._pulse_phase + 0.08) % (2 * math.pi)
         self.update()
 
     def _on_ring_tick(self) -> None:
@@ -239,29 +288,20 @@ class VoidIcon(QWidget):
     # -------------------------------------------------------------------- state
     def set_state(self, state: AgentState) -> None:
         self._state = state
-        # Stop all timers
-        self._pulse_timer.stop()
-        self._ring_timer.stop()
-        self._scan_timer.stop()
-        self._progress_timer.stop()
+        self._stop_timers()
 
         if state == AgentState.LISTENING:
             self._pulse_phase = 0.0
             self._pulse_timer.start()
-        elif state == AgentState.THINKING:
+        elif state in (AgentState.THINKING, AgentState.PLANNING):
             self._ring_angle = 0
             self._ring_timer.start()
         elif state == AgentState.OBSERVING:
             self._scan_offset = 0
             self._scan_timer.start()
-        elif state == AgentState.EXECUTING:
+        elif state in (AgentState.EXECUTING, AgentState.VERIFYING):
             self._progress = 0.0
             self._progress_timer.start()
-        elif state == AgentState.COMPLETED:
-            # Brief success flash handled by parent
-            pass
-        elif state == AgentState.ERROR or state == AgentState.PAUSED:
-            pass
 
         self.update()
 
@@ -274,7 +314,6 @@ class VoidIcon(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect()
 
-        # Draw background circle
         margin = 2
         inner = rect.adjusted(margin, margin, -margin, -margin)
         path = QPainterPath()
@@ -282,14 +321,14 @@ class VoidIcon(QWidget):
 
         # Base fill
         if self._state == AgentState.PAUSED:
-            base = QColor("#0d0d0d")
-        elif self._state == AgentState.ERROR:
-            base = QColor("#2a0505")
+            base = QColor(theme.SURFACE)
+        elif self._state in (AgentState.ERROR, AgentState.FAILED):
+            base = QColor("#2a1311")
         else:
-            base = QColor("#000000")
+            base = QColor(theme.BG)
         painter.fillPath(path, base)
 
-        # Draw logo backdrop (dark crimson circle for contrast)
+        # Draw logo backdrop (dark circle for contrast)
         if self._logo_pixmap:
             backdrop_size = min(inner.width(), inner.height()) - 6
             backdrop_rect = QRectF(
@@ -298,12 +337,10 @@ class VoidIcon(QWidget):
                 backdrop_size,
                 backdrop_size,
             )
-            painter.setBrush(QBrush(QColor("#1a0505")))
+            painter.setBrush(QBrush(QColor(theme.SURFACE)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(backdrop_rect)
 
-            # Draw logo
-            logo_rect = inner
             logo_size = min(inner.width(), inner.height()) - 10
             logo_rect = QRect(
                 inner.center().x() - logo_size // 2,
@@ -316,84 +353,86 @@ class VoidIcon(QWidget):
         # State overlays
         if self._state == AgentState.LISTENING:
             self._paint_listening(painter, inner)
-        elif self._state == AgentState.THINKING:
+        elif self._state in (AgentState.THINKING, AgentState.PLANNING):
             self._paint_thinking(painter, inner)
         elif self._state == AgentState.OBSERVING:
             self._paint_observing(painter, inner)
-        elif self._state == AgentState.EXECUTING:
+        elif self._state in (AgentState.EXECUTING, AgentState.VERIFYING):
             self._paint_executing(painter, inner)
+        elif self._state == AgentState.AWAITING_APPROVAL:
+            self._paint_awaiting_approval(painter, inner)
         elif self._state == AgentState.COMPLETED:
             self._paint_completed(painter, inner)
-        elif self._state == AgentState.ERROR:
+        elif self._state in (AgentState.ERROR, AgentState.FAILED):
             self._paint_error(painter, inner)
         elif self._state == AgentState.PAUSED:
             self._paint_paused(painter, inner)
 
         # Subtle border
-        pen = QPen(QColor("#8b0000"), 1.5)
+        border_color = theme.ACCENT
+        if self._state == AgentState.AWAITING_APPROVAL:
+            border_color = theme.WARNING
+        pen = QPen(QColor(border_color), 1.5)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
     def _paint_listening(self, painter: QPainter, rect: QRect) -> None:
-        # Subtle pulsing red ring
-        phase = getattr(self, "_pulse_phase", 0.0)
-        alpha = int(60 + 40 * abs(__import__("math").sin(phase)))
-        color = QColor(204, 17, 0, alpha)
+        alpha = int(60 + 40 * abs(math.sin(self._pulse_phase)))
+        color = QColor(theme.ACCENT)
+        color.setAlpha(alpha)
         pen = QPen(color, 3)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        margin = 6
-        inner = rect.adjusted(margin, margin, -margin, -margin)
+        inner = rect.adjusted(6, 6, -6, -6)
         path = QPainterPath()
         path.addRoundedRect(inner, 14, 14)
         painter.drawPath(path)
 
     def _paint_thinking(self, painter: QPainter, rect: QRect) -> None:
-        # Animated red arc ring
-        pen = QPen(QColor("#cc1100"), 3)
+        pen = QPen(QColor(theme.ACCENT_TEXT), 3)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        margin = 8
-        inner = rect.adjusted(margin, margin, -margin, -margin)
-        # Draw 270° arc rotating
+        inner = rect.adjusted(8, 8, -8, -8)
         start_angle = self._ring_angle * 16
-        span = 270 * 16
-        painter.drawArc(inner, start_angle, span)
+        painter.drawArc(inner, start_angle, 270 * 16)
 
     def _paint_observing(self, painter: QPainter, rect: QRect) -> None:
-        # Horizontal scanning line
-        pen = QPen(QColor(204, 17, 0, 180), 2)
+        pen = QPen(QColor(theme.ACCENT_TEXT), 2)
         pen.setCosmetic(True)
         painter.setPen(pen)
         y = rect.top() + (self._scan_offset % rect.height())
         painter.drawLine(rect.left() + 6, y, rect.right() - 6, y)
 
     def _paint_executing(self, painter: QPainter, rect: QRect) -> None:
-        # Circular progress ring
-        pen_bg = QPen(QColor("#2a0505"), 3)
+        pen_bg = QPen(QColor(theme.BORDER), 3)
         pen_bg.setCosmetic(True)
         painter.setPen(pen_bg)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        margin = 8
-        inner = rect.adjusted(margin, margin, -margin, -margin)
+        inner = rect.adjusted(8, 8, -8, -8)
         painter.drawEllipse(inner)
 
-        pen_fg = QPen(QColor("#cc1100"), 3)
+        pen_fg = QPen(QColor(theme.ACCENT), 3)
         pen_fg.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen_fg.setCosmetic(True)
         painter.setPen(pen_fg)
-        start_angle = 90 * 16
-        span = int(-360 * self._progress * 16)
-        painter.drawArc(inner, start_angle, span)
+        painter.drawArc(inner, 90 * 16, int(-360 * self._progress * 16))
+
+    def _paint_awaiting_approval(self, painter: QPainter, rect: QRect) -> None:
+        # Static amber ring: an action is waiting for the user's decision.
+        pen = QPen(QColor(theme.WARNING), 3)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        inner = rect.adjusted(6, 6, -6, -6)
+        painter.drawEllipse(inner)
 
     def _paint_completed(self, painter: QPainter, rect: QRect) -> None:
-        # Brief green checkmark
-        pen = QPen(QColor("#00cc44"), 3)
+        pen = QPen(QColor(theme.SUCCESS), 3)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setCosmetic(True)
         painter.setPen(pen)
@@ -403,8 +442,7 @@ class VoidIcon(QWidget):
         painter.drawLine(cx - size // 4, cy + size // 3, cx + size // 2, cy - size // 3)
 
     def _paint_error(self, painter: QPainter, rect: QRect) -> None:
-        # Red X
-        pen = QPen(QColor("#ff3333"), 3)
+        pen = QPen(QColor(theme.DANGER), 3)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setCosmetic(True)
         painter.setPen(pen)
@@ -417,9 +455,7 @@ class VoidIcon(QWidget):
         )
 
     def _paint_paused(self, painter: QPainter, rect: QRect) -> None:
-        # Dimmed appearance - already handled by base fill
-        # Add two vertical bars (pause symbol)
-        pen = QPen(QColor("#555555"), 2)
+        pen = QPen(QColor(theme.TEXT_FAINT), 2)
         pen.setCosmetic(True)
         painter.setPen(pen)
         cx, cy = rect.center().x(), rect.center().y()
@@ -430,8 +466,6 @@ class VoidIcon(QWidget):
     # ---------------------------------------------------------------- mouse
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            # Start a debounce timer to confirm a single click unless a
-            # second click (double click) arrives first.
             if self._click_timer is None:
                 self._click_timer = QTimer(self)
                 self._click_timer.setSingleShot(True)
@@ -464,7 +498,6 @@ class VoidIcon(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            # Cancel the pending single click and emit double click instead
             if self._click_timer is not None:
                 self._click_timer.stop()
                 self._click_timer = None
@@ -487,11 +520,9 @@ class VoidIcon(QWidget):
         screen_geoms = [s.availableGeometry() for s in QApplication.screens()]
         if not screen_geoms:
             return
-        # Union of all screens
         union = screen_geoms[0]
         for g in screen_geoms[1:]:
             union = union.united(g)
-        # Keep fully inside union
         size = self.size()
         if pos.x() < union.left():
             pos.setX(union.left())
@@ -521,23 +552,15 @@ class QuickCommandPanel(QDialog):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setModal(False)
+        self.setStyleSheet(theme.panel_qss())
 
         # Main container with rounded corners and shadow
         self._container = QFrame(self)
         self._container.setObjectName("panelContainer")
-        self._container.setStyleSheet(
-            """
-            QFrame#panelContainer {
-                background: #0d0d0d;
-                border: 1px solid #330000;
-                border-radius: 14px;
-            }
-        """
-        )
         shadow = QGraphicsDropShadowEffect(self._container)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 200))
+        shadow.setBlurRadius(20)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, 170))
         self._container.setGraphicsEffect(shadow)
 
         layout = QVBoxLayout(self)
@@ -545,106 +568,97 @@ class QuickCommandPanel(QDialog):
         layout.addWidget(self._container)
 
         inner = QVBoxLayout(self._container)
-        inner.setContentsMargins(16, 14, 16, 14)
-        inner.setSpacing(10)
+        inner.setContentsMargins(theme.SPACE_4, theme.SPACE_3 + 2, theme.SPACE_4, theme.SPACE_3 + 2)
+        inner.setSpacing(theme.SPACE_2 + 2)
 
-        # Header: status + expand
+        # Header: title + status + dashboard button
         header = QHBoxLayout()
+        header.setSpacing(theme.SPACE_2)
         self._status_label = QLabel("VOID")
-        self._status_label.setStyleSheet("color: #cc1100; font-weight: 600; font-size: 13px;")
+        self._status_label.setObjectName("panelTitle")
         header.addWidget(self._status_label)
+
+        self._state_label = QLabel("Idle")
+        self._state_label.setObjectName("panelStatus")
+        header.addWidget(self._state_label)
         header.addStretch()
+
         self._expand_btn = QPushButton("Dashboard")
+        self._expand_btn.setObjectName("panelGhostButton")
         self._expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._expand_btn.setStyleSheet(
-            """
-            QPushButton {
-                background: transparent;
-                color: #888;
-                border: 1px solid #330000;
-                border-radius: 6px;
-                padding: 4px 10px;
-                font-size: 11px;
-            }
-            QPushButton:hover { color: #cc1100; border-color: #550000; }
-        """
-        )
         self._expand_btn.clicked.connect(self.expand_requested.emit)
         header.addWidget(self._expand_btn)
         inner.addLayout(header)
 
         # Current task line
-        self._task_label = QLabel("Idle")
-        self._task_label.setStyleSheet("color: #666; font-size: 11px;")
+        self._task_label = QLabel("Ready")
+        self._task_label.setObjectName("panelTask")
         self._task_label.setWordWrap(True)
         inner.addWidget(self._task_label)
 
+        # Connection hint (hidden while online)
+        self._connection_label = QLabel("")
+        self._connection_label.setObjectName("panelConnection")
+        self._connection_label.setWordWrap(True)
+        self._connection_label.hide()
+        inner.addWidget(self._connection_label)
+
         # Input row
         input_row = QHBoxLayout()
-        input_row.setSpacing(8)
-        self._input = QLabel("Type or speak a command…")
-        self._input.setStyleSheet(
-            """
-            background: #151515;
-            border: 1px solid #2a0000;
-            border-radius: 8px;
-            padding: 8px 12px;
-            color: #ccc;
-            font-size: 12px;
-        """
-        )
-        self._input.setMinimumHeight(36)
-        self._input.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        input_row.setSpacing(theme.SPACE_2)
+        self._input = QLineEdit()
+        self._input.setObjectName("panelInput")
+        self._input.setPlaceholderText("Type a command…")
+        self._input.setClearButtonEnabled(True)
+        self._input.setAccessibleName("Command")
+        self._input.returnPressed.connect(self._on_send)
+        self._input.textChanged.connect(self._on_input_changed)
         input_row.addWidget(self._input, 1)
 
         self._mic_btn = QPushButton()
-        self._mic_btn.setFixedSize(36, 36)
+        self._mic_btn.setObjectName("panelIconButton")
+        self._mic_btn.setFixedSize(38, 38)
         self._mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mic_btn.setStyleSheet(
-            """
-            QPushButton {
-                background: #1a0505;
-                border: 1px solid #440000;
-                border-radius: 8px;
-            }
-            QPushButton:hover { background: #2a0808; border-color: #cc1100; }
-        """
-        )
+        self._mic_btn.setToolTip("Voice command")
+        self._mic_btn.setAccessibleName("Voice command")
         self._mic_btn.setIcon(self.style().standardIcon(self.style().StandardPixmap.SP_MediaPlay))
-        self._mic_btn.setIconSize(QSize(18, 18))
+        self._mic_btn.setIconSize(QSize(16, 16))
         self._mic_btn.clicked.connect(self.voice_requested.emit)
         input_row.addWidget(self._mic_btn)
 
         self._send_btn = QPushButton("Send")
-        self._send_btn.setFixedSize(60, 36)
+        self._send_btn.setObjectName("panelSendButton")
+        self._send_btn.setFixedHeight(38)
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._send_btn.setStyleSheet(
-            """
-            QPushButton {
-                background: #cc1100;
-                color: #fff;
-                border: none;
-                border-radius: 8px;
-                font-weight: 600;
-                font-size: 12px;
-            }
-            QPushButton:hover { background: #e01100; }
-            QPushButton:pressed { background: #990d00; }
-        """
-        )
+        self._send_btn.setEnabled(False)
+        self._send_btn.setDefault(True)
         self._send_btn.clicked.connect(self._on_send)
         input_row.addWidget(self._send_btn)
         inner.addLayout(input_row)
 
+        hint = QLabel("Enter to send · Esc to close")
+        hint.setObjectName("panelStatus")
+        inner.addWidget(hint)
+
         self._container.adjustSize()
         self.setFixedWidth(340)
 
+    def _on_input_changed(self, text: str) -> None:
+        self._send_btn.setEnabled(bool(text.strip()))
+
     def _on_send(self) -> None:
         text = self._input.text().strip()
-        if text and text != "Type or speak a command…":
-            self.command_submitted.emit(text)
-            self._input.clear()
+        if not text:
+            return
+        self.command_submitted.emit(text)
+        self._input.clear()
+        self.hide()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
             self.hide()
+            return
+        super().keyPressEvent(event)
 
     def set_status_text(self, text: str) -> None:
         self._status_label.setText(text)
@@ -652,15 +666,33 @@ class QuickCommandPanel(QDialog):
     def set_task_text(self, text: str) -> None:
         self._task_label.setText(text)
 
+    def set_state_text(self, state: str) -> None:
+        self._state_label.setText(state.replace("_", " ").capitalize())
+        color = theme.state_color(state)
+        self._state_label.setStyleSheet(f"color: {color};")
+
+    def set_connection(self, online: bool, detail: str = "") -> None:
+        """Show or hide the offline hint."""
+        if online:
+            self._connection_label.hide()
+            self._connection_label.setText("")
+            return
+        message = "Backend offline."
+        if detail:
+            message += f" {detail.strip()}"
+        self._connection_label.setText(message[:220])
+        self._connection_label.show()
+
     def show_at(self, global_pos: QPoint) -> None:
         """Position the panel near the icon, clamped to screen."""
         self._clamp_and_move(global_pos)
+        self._input.clear()
         super().show()
         self.raise_()
         self.activateWindow()
+        self._input.setFocus()
 
     def _clamp_and_move(self, anchor: QPoint) -> None:
-        # Try below the anchor, fallback above, left, right
         screens = QApplication.screens()
         if not screens:
             self.move(anchor)
@@ -670,7 +702,6 @@ class QuickCommandPanel(QDialog):
             screen = screens[0]
         avail = screen.availableGeometry()
 
-        # Preferred: below and centered horizontally
         x = anchor.x() - self.width() // 2
         y = anchor.y() + 8
 
@@ -679,7 +710,6 @@ class QuickCommandPanel(QDialog):
         if x + self.width() > avail.right():
             x = avail.right() - self.width() - 8
         if y + self.height() > avail.bottom():
-            # Try above
             y = anchor.y() - self.height() - 8
             if y < avail.top():
                 y = avail.top() + 8
@@ -690,33 +720,29 @@ class QuickCommandPanel(QDialog):
 class DashboardWindow(QDialog):
     """Full VOID dashboard window opened on double-click."""
 
+    command_submitted = Signal(str)
+    approval_requested = Signal(str, bool)
+
     def __init__(self, settings, api_client, parent: QWidget | None = None):
         super().__init__(parent)
         self._settings = settings
         self._api = api_client
+        self._online = True
         self.setWindowTitle("VOID Dashboard")
         self.setWindowFlags(
             Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.resize(720, 520)
+        self.setStyleSheet(theme.dashboard_qss())
+        self.resize(760, 560)
 
         # Container
         self._container = QFrame(self)
         self._container.setObjectName("dashContainer")
-        self._container.setStyleSheet(
-            """
-            QFrame#dashContainer {
-                background: #0a0a0a;
-                border: 1px solid #330000;
-                border-radius: 16px;
-            }
-        """
-        )
         shadow = QGraphicsDropShadowEffect(self._container)
-        shadow.setBlurRadius(32)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 220))
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 180))
         self._container.setGraphicsEffect(shadow)
 
         layout = QVBoxLayout(self)
@@ -724,106 +750,164 @@ class DashboardWindow(QDialog):
         layout.addWidget(self._container)
 
         inner = QVBoxLayout(self._container)
-        inner.setContentsMargins(24, 20, 24, 20)
-        inner.setSpacing(16)
+        inner.setContentsMargins(theme.SPACE_6, theme.SPACE_4 + 4, theme.SPACE_6, theme.SPACE_6)
+        inner.setSpacing(theme.SPACE_4)
 
         # Title bar
         title_bar = QHBoxLayout()
-        title = QLabel("VOID Dashboard")
-        title.setStyleSheet("color: #cc1100; font-size: 18px; font-weight: 700; letter-spacing: 1px;")
+        title_bar.setSpacing(theme.SPACE_3)
+        title = QLabel("VOID")
+        title.setObjectName("dashTitle")
         title_bar.addWidget(title)
+
+        self._subtitle = QLabel("Autonomous desktop intelligence")
+        self._subtitle.setObjectName("dashSubtitle")
+        title_bar.addWidget(self._subtitle)
         title_bar.addStretch()
+
+        self._state_label = QLabel("Connecting…")
+        self._state_label.setObjectName("dashState")
+        title_bar.addWidget(self._state_label)
+
         close_btn = QPushButton("✕")
-        close_btn.setFixedSize(28, 28)
+        close_btn.setObjectName("dashCloseButton")
+        close_btn.setFixedSize(32, 32)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet(
-            """
-            QPushButton { background: transparent; color: #888; border: none; font-size: 14px; }
-            QPushButton:hover { color: #cc1100; }
-        """
-        )
+        close_btn.setAccessibleName("Close dashboard")
         close_btn.clicked.connect(self.close)
         title_bar.addWidget(close_btn)
         inner.addLayout(title_bar)
 
-        # Status row
-        self._state_label = QLabel("State: Idle")
-        self._state_label.setStyleSheet("color: #aaa; font-size: 13px;")
-        inner.addWidget(self._state_label)
+        # Offline banner (hidden while connected)
+        self._offline_label = QLabel("")
+        self._offline_label.setObjectName("dashOffline")
+        self._offline_label.setWordWrap(True)
+        self._offline_label.hide()
+        inner.addWidget(self._offline_label)
 
-        # Quick command input (same as panel but embedded)
+        # Quick command input
         input_row = QHBoxLayout()
-        self._dash_input = QLabel("Type a command…")
-        self._dash_input.setStyleSheet(
-            """
-            background: #121212;
-            border: 1px solid #2a0000;
-            border-radius: 10px;
-            padding: 10px 14px;
-            color: #ddd;
-            font-size: 13px;
-        """
-        )
-        self._dash_input.setMinimumHeight(44)
-        self._dash_input.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        input_row.setSpacing(theme.SPACE_2 + 2)
+        self._dash_input = QLineEdit()
+        self._dash_input.setObjectName("dashInput")
+        self._dash_input.setPlaceholderText("Type a command, for example: open notepad")
+        self._dash_input.setClearButtonEnabled(True)
+        self._dash_input.setAccessibleName("Command")
+        self._dash_input.returnPressed.connect(self._on_dash_send)
+        self._dash_input.textChanged.connect(self._on_input_changed)
         input_row.addWidget(self._dash_input, 1)
-        dash_send = QPushButton("Execute")
-        dash_send.setFixedSize(100, 44)
-        dash_send.setCursor(Qt.CursorShape.PointingHandCursor)
-        dash_send.setStyleSheet(
-            """
-            QPushButton {
-                background: #cc1100; color: #fff; border: none; border-radius: 10px;
-                font-weight: 600; font-size: 13px;
-            }
-            QPushButton:hover { background: #e01100; }
-        """
-        )
-        dash_send.clicked.connect(self._on_dash_send)
-        input_row.addWidget(dash_send)
+
+        self._dash_send = QPushButton("Execute")
+        self._dash_send.setObjectName("dashSendButton")
+        self._dash_send.setFixedHeight(44)
+        self._dash_send.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dash_send.setEnabled(False)
+        self._dash_send.clicked.connect(self._on_dash_send)
+        input_row.addWidget(self._dash_send)
         inner.addLayout(input_row)
 
         # Recent tasks list
-        self._tasks_label = QLabel("Recent Tasks")
-        self._tasks_label.setStyleSheet("color: #cc1100; font-size: 12px; font-weight: 600; margin-top: 8px;")
+        self._tasks_label = QLabel("RECENT TASKS")
+        self._tasks_label.setObjectName("dashSectionTitle")
         inner.addWidget(self._tasks_label)
 
         self._tasks_list = QVBoxLayout()
-        self._tasks_list.setSpacing(6)
+        self._tasks_list.setSpacing(theme.SPACE_2)
         inner.addLayout(self._tasks_list)
+
+        self._empty_label = QLabel("Loading tasks…")
+        self._empty_label.setObjectName("taskEmpty")
+        inner.addWidget(self._empty_label)
         inner.addStretch()
+
+    # ---------------------------------------------------------------- actions
+    def _on_input_changed(self, text: str) -> None:
+        self._dash_send.setEnabled(bool(text.strip()))
 
     def _on_dash_send(self) -> None:
         text = self._dash_input.text().strip()
-        if text and text != "Type a command…":
-            self._dash_input.clear()
-            # Fire and forget via API (run on a dedicated thread since this widget
-            # runs on the main Qt thread with no running asyncio loop)
-            import threading
+        if not text:
+            return
+        self._dash_input.clear()
+        self.command_submitted.emit(text)
 
-            def _send():
-                import asyncio
+    # ----------------------------------------------------------------- status
+    def set_connection(self, online: bool, detail: str = "") -> None:
+        self._online = bool(online)
+        if online:
+            self._offline_label.hide()
+            self._offline_label.setText("")
+            return
+        message = "Backend offline — start the VOID backend and make sure the API token is available."
+        if detail:
+            message = f"{message} ({detail.strip()[:160]})"
+        self._offline_label.setText(message)
+        self._offline_label.show()
 
-                asyncio.run(self._api.send_command(text))
-
-            threading.Thread(target=_send, daemon=True).start()
-
-    def update_status(self, data: dict) -> None:
-        state = data.get("state", "idle")
-        self._state_label.setText(f"State: {state.capitalize()}")
-        # Update tasks
+    def _clear_tasks(self) -> None:
         while self._tasks_list.count():
             item = self._tasks_list.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        for task in data.get("recent_tasks", [])[:10]:
-            label = QLabel(f"• {task['text'][:80]} — {task['status']}")
-            label.setStyleSheet("color: #999; font-size: 12px;")
-            self._tasks_list.addWidget(label)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def update_status(self, data: dict) -> None:
+        state = str(data.get("state", "idle"))
+        self._state_label.setText(state.replace("_", " ").capitalize())
+        color = theme.state_color(state)
+        self._state_label.setStyleSheet(
+            f"color: {color}; background: {theme.SURFACE_RAISED}; border: 1px solid {theme.BORDER};"
+            f" border-radius: {theme.RADIUS_SM}px; padding: 4px 10px; font-weight: 600;"
+        )
+
+        self._clear_tasks()
+        tasks = data.get("recent_tasks") or []
+        if not tasks:
+            self._empty_label.setText("No tasks yet. Send a command above to get started.")
+            self._empty_label.show()
+            return
+        self._empty_label.hide()
+        for task in tasks[:10]:
+            self._tasks_list.addWidget(self._task_row(task))
+
+    def _task_row(self, task: dict) -> QWidget:
+        row = QFrame()
+        row.setObjectName("taskRow")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(theme.SPACE_3, theme.SPACE_2 + 2, theme.SPACE_3, theme.SPACE_2 + 2)
+        row_layout.setSpacing(theme.SPACE_3)
+
+        text = str(task.get("text", ""))[:90]
+        text_label = QLabel(text)
+        text_label.setObjectName("taskText")
+        row_layout.addWidget(text_label, 1)
+
+        status = str(task.get("status", "queued"))
+        if status == "awaiting_approval":
+            approve_btn = QPushButton("Approve")
+            approve_btn.setObjectName("taskApproveButton")
+            approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            approve_btn.clicked.connect(
+                lambda _=False, tid=str(task.get("id", "")): self.approval_requested.emit(tid, True)
+            )
+            row_layout.addWidget(approve_btn)
+
+            deny_btn = QPushButton("Deny")
+            deny_btn.setObjectName("taskDenyButton")
+            deny_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            deny_btn.clicked.connect(
+                lambda _=False, tid=str(task.get("id", "")): self.approval_requested.emit(tid, False)
+            )
+            row_layout.addWidget(deny_btn)
+
+        status_label = QLabel(status.replace("_", " "))
+        status_label.setObjectName("taskStatus")
+        status_label.setStyleSheet(f"color: {theme.status_color(status)};")
+        row_layout.addWidget(status_label)
+        return row
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        # Center on primary screen
         screen = QApplication.primaryScreen()
         if screen:
             geom = screen.availableGeometry()
@@ -833,24 +917,25 @@ class DashboardWindow(QDialog):
 class SettingsDialog(QDialog):
     """Companion settings dialog."""
 
+    icon_size_changed = Signal(int)
+    always_on_top_changed = Signal(bool)
+    api_url_changed = Signal(str)
+
     def __init__(self, settings, parent: QWidget | None = None):
         super().__init__(parent)
         self._settings = settings
         self.setWindowTitle("VOID Settings")
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedWidth(400)
+        self.setStyleSheet(theme.settings_qss())
+        self.setFixedWidth(420)
 
         container = QFrame(self)
-        container.setStyleSheet(
-            """
-            QFrame { background: #0d0d0d; border: 1px solid #330000; border-radius: 14px; }
-        """
-        )
+        container.setObjectName("settingsContainer")
         shadow = QGraphicsDropShadowEffect(container)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 200))
+        shadow.setBlurRadius(20)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, 170))
         container.setGraphicsEffect(shadow)
 
         layout = QVBoxLayout(self)
@@ -858,94 +943,102 @@ class SettingsDialog(QDialog):
         layout.addWidget(container)
 
         inner = QVBoxLayout(container)
-        inner.setContentsMargins(20, 18, 20, 18)
-        inner.setSpacing(14)
+        inner.setContentsMargins(theme.SPACE_6 - 4, theme.SPACE_4 + 2, theme.SPACE_6 - 4, theme.SPACE_4 + 2)
+        inner.setSpacing(theme.SPACE_3 + 2)
 
         title = QLabel("Settings")
-        title.setStyleSheet("color: #cc1100; font-size: 16px; font-weight: 700;")
+        title.setObjectName("settingsTitle")
         inner.addWidget(title)
 
         # Always on top
         self._always_top = QPushButton(
             "Always on Top: ON" if settings.always_on_top else "Always on Top: OFF"
         )
+        self._always_top.setObjectName("settingsToggle")
         self._always_top.setCheckable(True)
         self._always_top.setChecked(settings.always_on_top)
-        self._always_top.setStyleSheet(self._toggle_style())
+        self._always_top.setCursor(Qt.CursorShape.PointingHandCursor)
         self._always_top.toggled.connect(self._on_always_top)
         inner.addWidget(self._always_top)
 
         # Show tooltip
         self._tooltip = QPushButton("Tooltip: ON" if settings.show_tooltip else "Tooltip: OFF")
+        self._tooltip.setObjectName("settingsToggle")
         self._tooltip.setCheckable(True)
         self._tooltip.setChecked(settings.show_tooltip)
-        self._tooltip.setStyleSheet(self._toggle_style())
+        self._tooltip.setCursor(Qt.CursorShape.PointingHandCursor)
         self._tooltip.toggled.connect(self._on_tooltip)
         inner.addWidget(self._tooltip)
 
         # Icon size
         size_row = QHBoxLayout()
-        size_label = QLabel("Icon Size:")
-        size_label.setStyleSheet("color: #aaa;")
+        size_row.setSpacing(theme.SPACE_2)
+        size_label = QLabel("Icon Size")
+        size_label.setObjectName("settingsLabel")
         size_row.addWidget(size_label)
-        self._size_input = QLabel(str(settings.icon_size))
-        self._size_input.setStyleSheet("color: #ccc; font-family: monospace; min-width: 40px;")
-        size_row.addWidget(self._size_input)
         size_row.addStretch()
         dec = QPushButton("−")
-        dec.setFixedSize(28, 28)
+        dec.setObjectName("settingsToggle")
+        dec.setFixedSize(32, 32)
+        dec.setCursor(Qt.CursorShape.PointingHandCursor)
+        dec.setAccessibleName("Decrease icon size")
         dec.clicked.connect(lambda: self._adjust_size(-8))
-        inc = QPushButton("+")
-        inc.setFixedSize(28, 28)
-        inc.clicked.connect(lambda: self._adjust_size(8))
         size_row.addWidget(dec)
+
+        self._size_input = QSpinBox()
+        self._size_input.setObjectName("settingsSpin")
+        self._size_input.setRange(64, 256)
+        self._size_input.setSingleStep(8)
+        self._size_input.setSuffix(" px")
+        self._size_input.setValue(settings.icon_size)
+        self._size_input.setAccessibleName("Icon size in pixels")
+        self._size_input.valueChanged.connect(self._on_size_changed)
+        size_row.addWidget(self._size_input)
+
+        inc = QPushButton("+")
+        inc.setObjectName("settingsToggle")
+        inc.setFixedSize(32, 32)
+        inc.setCursor(Qt.CursorShape.PointingHandCursor)
+        inc.setAccessibleName("Increase icon size")
+        inc.clicked.connect(lambda: self._adjust_size(8))
         size_row.addWidget(inc)
         inner.addLayout(size_row)
 
         # API URL
-        url_row = QHBoxLayout()
-        url_label = QLabel("Backend URL:")
-        url_label.setStyleSheet("color: #aaa;")
-        url_row.addWidget(url_label)
-        self._url_input = QLabel(settings.api_url)
-        self._url_input.setStyleSheet("color: #666; font-family: monospace; font-size: 11px;")
-        self._url_input.setWordWrap(True)
-        url_row.addWidget(self._url_input, 1)
-        inner.addLayout(url_row)
+        url_label = QLabel("Backend URL")
+        url_label.setObjectName("settingsLabel")
+        inner.addWidget(url_label)
+        self._url_input = QLineEdit(settings.api_url)
+        self._url_input.setObjectName("settingsInput")
+        self._url_input.setPlaceholderText("http://127.0.0.1:8765")
+        self._url_input.setAccessibleName("Backend URL")
+        self._url_input.editingFinished.connect(self._on_url_edited)
+        inner.addWidget(self._url_input)
+
+        # Token hint
+        token = resolve_api_token(settings)
+        self._token_hint = QLabel(
+            "API token: found"
+            if token
+            else "API token: not found — start the backend once or set VOID_API_TOKEN"
+        )
+        self._token_hint.setObjectName("settingsLabel")
+        self._token_hint.setWordWrap(True)
+        inner.addWidget(self._token_hint)
 
         # Close button
-        close_btn = QPushButton("Close")
-        close_btn.setFixedHeight(36)
+        close_btn = QPushButton("Done")
+        close_btn.setObjectName("settingsPrimary")
+        close_btn.setFixedHeight(38)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet(
-            """
-            QPushButton {
-                background: #cc1100;
-                color: #fff;
-                border: none;
-                border-radius: 8px;
-                font-weight: 600;
-            }
-            QPushButton:hover { background: #e01100; }
-        """
-        )
         close_btn.clicked.connect(self.accept)
         inner.addWidget(close_btn)
-
-    def _toggle_style(self) -> str:
-        return """
-            QPushButton {
-                background: #151515; border: 1px solid #330000; border-radius: 8px;
-                padding: 10px 14px; color: #ccc; text-align: left; font-size: 13px;
-            }
-            QPushButton:checked { border-color: #cc1100; color: #fff; background: #1a0505; }
-            QPushButton:hover { border-color: #550000; }
-        """
 
     def _on_always_top(self, checked: bool) -> None:
         self._settings.always_on_top = checked
         self._settings.save()
         self._always_top.setText("Always on Top: ON" if checked else "Always on Top: OFF")
+        self.always_on_top_changed.emit(checked)
 
     def _on_tooltip(self, checked: bool) -> None:
         self._settings.show_tooltip = checked
@@ -954,10 +1047,22 @@ class SettingsDialog(QDialog):
 
     def _adjust_size(self, delta: int) -> None:
         new_size = max(64, min(256, self._settings.icon_size + delta))
-        self._settings.icon_size = new_size
+        self._size_input.setValue(new_size)
+
+    def _on_size_changed(self, value: int) -> None:
+        self._settings.icon_size = int(value)
         self._settings.save()
-        self._size_input.setText(str(new_size))
-        # Parent will handle resize
+        self.icon_size_changed.emit(int(value))
+
+    def _on_url_edited(self) -> None:
+        url = self._url_input.text().strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            self._url_input.setText(self._settings.api_url)
+            return
+        if url != self._settings.api_url:
+            self._settings.api_url = url
+            self._settings.save()
+            self.api_url_changed.emit(url)
 
 
 class TrayMenu(QMenu):
@@ -965,14 +1070,7 @@ class TrayMenu(QMenu):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setStyleSheet(
-            """
-            QMenu { background: #0d0d0d; border: 1px solid #330000; border-radius: 8px; padding: 6px; }
-            QMenu::item { padding: 8px 20px; color: #ddd; border-radius: 4px; }
-            QMenu::item:selected { background: #1a0505; color: #fff; }
-            QMenu::separator { height: 1px; background: #330000; margin: 6px 12px; }
-        """
-        )
+        self.setStyleSheet(theme.menu_qss())
 
     def add_action(self, text: str, callback, icon: QIcon | None = None):
         action = super().addAction(text)

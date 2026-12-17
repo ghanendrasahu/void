@@ -1,8 +1,11 @@
-"""Async HTTP client for the VOID backend API."""
+"""Async HTTP + WebSocket client for the VOID backend API."""
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,11 +24,33 @@ class ApiError(Exception):
 
 
 class VoidApiClient:
-    """Thin async client for the VOID backend."""
+    """Async client for the VOID backend.
 
-    def __init__(self, base_url: str) -> None:
+    When an API token is configured it is sent as a Bearer token on every REST
+    request and on WebSocket connections.
+    """
+
+    def __init__(self, base_url: str, token: str = "", timeout: float = 10.0) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=10.0)
+        self.token = (token or "").strip()
+        self.timeout = timeout
+        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
+        self._apply_token()
+
+    # ---------------------------------------------------------------- config
+    def _apply_token(self) -> None:
+        if self.token:
+            self._client.headers["Authorization"] = f"Bearer {self.token}"
+        else:
+            self._client.headers.pop("Authorization", None)
+
+    def set_token(self, token: str) -> None:
+        self.token = (token or "").strip()
+        self._apply_token()
+
+    def set_base_url(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._client.base_url = httpx.URL(self.base_url)
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -39,8 +64,20 @@ class VoidApiClient:
         return await self._get("/api/v1/status")
 
     # ---------------------------------------------------------------- commands
-    async def send_command(self, text: str, source: str = "companion") -> dict[str, Any]:
-        return await self._post("/api/v1/command", {"text": text, "source": source})
+    async def send_command(
+        self,
+        text: str,
+        source: str = "companion",
+        *,
+        profile: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"text": text, "source": source}
+        if profile:
+            payload["profile"] = profile
+        if model:
+            payload["model"] = model
+        return await self._post("/api/v1/command", payload)
 
     async def pause_agent(self) -> dict[str, Any]:
         return await self._post("/api/v1/pause", {})
@@ -53,6 +90,21 @@ class VoidApiClient:
 
     async def list_tasks(self, limit: int = 20) -> list[dict[str, Any]]:
         return await self._get("/api/v1/tasks", params={"limit": limit})
+
+    async def approve_task(self, task_id: str, approved: bool, note: str = "") -> dict[str, Any]:
+        return await self._post(f"/api/v1/tasks/{task_id}/approve", {"approved": approved, "note": note})
+
+    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+        return await self._post(f"/api/v1/tasks/{task_id}/cancel", {})
+
+    async def list_models(self) -> dict[str, Any]:
+        return await self._get("/api/v1/models")
+
+    async def list_memories(self, query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if query:
+            params["query"] = query
+        return await self._get("/api/v1/memories", params=params)
 
     # -------------------------------------------------------------------- voice
     async def voice_status(self) -> dict[str, Any]:
@@ -67,11 +119,46 @@ class VoidApiClient:
         return self._handle(resp)
 
     # ------------------------------------------------------------------ websocket
-    async def ws_connect(self):
-        """Return an async context manager yielding a websocket."""
+    def ws_url(self) -> str:
+        """Build the authenticated WebSocket URL for the status stream."""
+        base = self.base_url
+        if base.startswith("https://"):
+            base = "wss://" + base[len("https://") :]
+        elif base.startswith("http://"):
+            base = "ws://" + base[len("http://") :]
+        url = base + "/api/v1/ws"
+        if self.token:
+            url += f"?token={self.token}"
+        return url
 
-        ws = await self._client.ws_connect("/api/v1/ws")
-        return ws
+    @asynccontextmanager
+    async def ws_connect(self) -> AsyncIterator[Any]:
+        """Open an authenticated WebSocket to the backend (requires websockets)."""
+        import websockets
+
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else None
+        async with websockets.connect(
+            self.ws_url(),
+            additional_headers=headers,
+            open_timeout=10,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=1_048_576,
+        ) as ws:
+            yield ws
+
+    async def ws_status_stream(self) -> AsyncIterator[dict[str, Any]]:
+        """Yield status payloads from the backend WebSocket."""
+        async with self.ws_connect() as ws:
+            async for raw in ws:
+                try:
+                    message = json.loads(raw)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if isinstance(message, dict) and message.get("type") == "status":
+                    payload = message.get("payload")
+                    if isinstance(payload, dict):
+                        yield payload
 
     # --------------------------------------------------------------- internals
     async def _get(self, path: str, params: dict | None = None) -> Any:

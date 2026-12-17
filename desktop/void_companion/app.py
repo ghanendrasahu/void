@@ -5,16 +5,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import logging
 import sys
 import threading
 import wave
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
-from .api_client import VoidApiClient
-from .config import CompanionSettings, load_companion_settings
+from .api_client import ApiError, VoidApiClient
+from .config import COMPANION_VERSION, CompanionSettings, load_companion_settings, resolve_api_token
 from .widgets import (
     AgentState,
     DashboardWindow,
@@ -24,16 +25,20 @@ from .widgets import (
     VoidIcon,
 )
 
+logger = logging.getLogger("void.companion")
+
 
 class CompanionApp(QObject):
     """Main application controller coordinating all companion components."""
 
     status_updated = Signal(dict)
+    connection_changed = Signal(bool, str)
+    icon_state_requested = Signal(object)
 
     def __init__(self, settings: CompanionSettings) -> None:
         super().__init__()
         self._settings = settings
-        self._api = VoidApiClient(settings.api_url)
+        self._api = VoidApiClient(settings.api_url, token=resolve_api_token(settings))
 
         # Core UI components
         self._icon: VoidIcon | None = None
@@ -45,6 +50,8 @@ class CompanionApp(QObject):
         # State
         self._visible = True
         self._last_status: dict | None = None
+        self._last_state: AgentState = AgentState.IDLE
+        self._online: bool | None = None
 
         # Background asyncio event loop for VoidApiClient calls (single long-lived loop)
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -89,7 +96,8 @@ class CompanionApp(QObject):
         if self._completion_timer:
             self._completion_timer.stop()
         if self._api and self._loop and self._loop.is_running():
-            self.run_async(self._api.close())
+            with contextlib.suppress(Exception):
+                self.run_async(self._api.close()).result(timeout=2.0)
         if self._icon:
             self._icon.close()
         if self._panel:
@@ -101,7 +109,8 @@ class CompanionApp(QObject):
 
         # Stop background asyncio loop
         if self._loop:
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._loop.stop)
         if self._loop_thread and self._loop_thread.is_alive():
             self._loop_thread.join(timeout=3.0)
 
@@ -116,7 +125,6 @@ class CompanionApp(QObject):
         self._loop_thread = threading.Thread(target=_run, name="void-api-loop", daemon=True)
         self._loop_thread.start()
 
-        # Wait until the loop is running
         for _ in range(100):
             if self._loop is not None and self._loop.is_running():
                 break
@@ -134,7 +142,6 @@ class CompanionApp(QObject):
 
     def _create_panel(self) -> None:
         self._panel = QuickCommandPanel(self._settings)
-        # Position initially off-screen; will be repositioned on show
         self._panel.hide()
 
     def _create_tray(self) -> None:
@@ -167,18 +174,17 @@ class CompanionApp(QObject):
         size = 32
         pix = QPixmap(size, size)
         pix.fill(Qt.GlobalColor.transparent)
-        from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 
         painter = QPainter(pix)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QBrush(QColor("#0a0303")))
-        painter.setPen(QPen(QColor("#cc1100"), 1.5))
+        painter.setBrush(QBrush(QColor("#121214")))
+        painter.setPen(QPen(QColor("#c92a1e"), 1.5))
         painter.drawEllipse(2, 2, size - 4, size - 4)
         font = painter.font()
         font.setPointSize(max(8, size // 3))
         font.setBold(True)
         painter.setFont(font)
-        painter.setPen(QColor("#cc1100"))
+        painter.setPen(QColor("#ff7b70"))
         painter.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "V")
         painter.end()
         return QIcon(pix)
@@ -197,31 +203,51 @@ class CompanionApp(QObject):
         self._panel.voice_requested.connect(self._on_voice_request)
 
         self.status_updated.connect(self._on_status_updated)
+        self.connection_changed.connect(self._on_connection_changed)
+        self.icon_state_requested.connect(self._on_icon_state_requested)
 
     # ---------------------------------------------------------------- api polling
     def _try_connect(self) -> None:
         async def _check():
             try:
                 await self._api.health()
-                self._reconnect_timer.stop()
+                self.connection_changed.emit(True, "")
                 self._poll_status()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - offline state is reported to the UI
+                self.connection_changed.emit(False, str(exc))
 
-        self.run_async(_check())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_check())
 
     def _poll_status(self) -> None:
         async def _fetch():
             try:
                 status = await self._api.get_status()
+                self.connection_changed.emit(True, "")
                 self.status_updated.emit(status)
-            except Exception:
-                if not self._reconnect_timer.isActive():
-                    self._reconnect_timer.start()
+            except Exception as exc:  # noqa: BLE001 - offline state is reported to the UI
+                self.connection_changed.emit(False, str(exc))
 
-        self.run_async(_fetch())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_fetch())
+
+    def _on_connection_changed(self, online: bool, detail: str) -> None:
+        self._online = bool(online)
+        if online:
+            if self._reconnect_timer.isActive():
+                self._reconnect_timer.stop()
+        elif not self._reconnect_timer.isActive():
+            self._reconnect_timer.start()
+        if self._panel:
+            self._panel.set_connection(online, detail)
+        if self._dashboard:
+            self._dashboard.set_connection(online, detail)
 
     # ---------------------------------------------------------------- icon handlers
+    def _on_icon_state_requested(self, state: object) -> None:
+        if self._icon and isinstance(state, AgentState):
+            self._icon.set_state(state)
+
     def _on_icon_click(self) -> None:
         """Single click → show quick command panel."""
         if self._panel and self._icon:
@@ -251,10 +277,24 @@ class CompanionApp(QObject):
         async def _send():
             try:
                 await self._api.send_command(text)
-            except Exception as exc:
-                print(f"Command failed: {exc}")
+                self._poll_status()
+            except ApiError as exc:
+                self.connection_changed.emit(False, str(exc))
+            except Exception as exc:  # noqa: BLE001
+                self.connection_changed.emit(False, str(exc))
 
-        self.run_async(_send())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_send())
+
+    def _on_approval_requested(self, task_id: str, approved: bool) -> None:
+        async def _decide():
+            try:
+                await self._api.approve_task(task_id, approved)
+            except Exception as exc:  # noqa: BLE001
+                self.connection_changed.emit(False, str(exc))
+
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_decide())
 
     def _on_voice_request(self) -> None:
         """Capture microphone audio and transcribe it via the backend voice API."""
@@ -262,29 +302,31 @@ class CompanionApp(QObject):
         async def _voice_flow():
             try:
                 await self._api.set_listening(True)
-                if self._icon:
-                    self._icon.set_state(AgentState.LISTENING)
-                audio_bytes = self._record_audio()
+                self.icon_state_requested.emit(AgentState.LISTENING)
+                audio_bytes = await asyncio.to_thread(self._record_audio)
+                if not audio_bytes:
+                    return
                 result = await self._api.transcribe(audio_bytes)
                 text = result.get("text", "").strip()
                 if text:
                     await self._api.send_command(text, source="voice")
-            except Exception as exc:
-                print(f"Voice request failed: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Voice request failed: %s", exc)
+                self.connection_changed.emit(False, str(exc))
             finally:
                 with contextlib.suppress(Exception):
                     await self._api.set_listening(False)
-                if self._icon:
-                    self._icon.set_state(AgentState.IDLE)
+                self.icon_state_requested.emit(AgentState.IDLE)
 
-        self.run_async(_voice_flow())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_voice_flow())
 
     def _record_audio(self, duration_seconds: float = 5.0, sample_rate: int = 16000) -> bytes:
         """Record mono WAV audio from the default microphone."""
         try:
             import sounddevice as sd
         except ImportError:
-            print("sounddevice not available; voice capture disabled")
+            logger.warning("sounddevice not available; voice capture disabled")
             return b""
 
         recording = sd.rec(
@@ -328,32 +370,57 @@ class CompanionApp(QObject):
         async def _fetch():
             try:
                 status = await self._api.get_status()
-                print(f"Agent status: {status.get('state')} — {status.get('current_task') or 'idle'}")
-            except Exception as exc:
-                print(f"Could not check agent status: {exc}")
+                logger.info("Agent status: %s", status.get("state"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not check agent status: %s", exc)
 
-        self.run_async(_fetch())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(_fetch())
 
     def _show_dashboard(self) -> None:
         if not self._dashboard:
             self._dashboard = DashboardWindow(self._settings, self._api)
             self._dashboard.finished.connect(self._on_dashboard_closed)
+            self._dashboard.command_submitted.connect(self._on_panel_command)
+            self._dashboard.approval_requested.connect(self._on_approval_requested)
+            if self._online is not None:
+                self._dashboard.set_connection(self._online, "")
         self._dashboard.show()
         self._dashboard.raise_()
         self._dashboard.activateWindow()
+        if self._last_status:
+            self._dashboard.update_status(self._last_status)
 
     def _on_dashboard_closed(self) -> None:
         self._dashboard = None
 
     def _show_settings(self) -> None:
-        dlg = SettingsDialog(self._settings, self._icon)
+        dlg = SettingsDialog(self._settings)
+        dlg.icon_size_changed.connect(self._apply_icon_size)
+        dlg.always_on_top_changed.connect(self._apply_always_on_top)
+        dlg.api_url_changed.connect(self._apply_api_url)
         dlg.exec()
 
+    def _apply_icon_size(self, size: int) -> None:
+        if self._icon:
+            self._icon.set_icon_size(size)
+
+    def _apply_always_on_top(self, enabled: bool) -> None:
+        if self._icon:
+            self._icon.apply_always_on_top(enabled)
+
+    def _apply_api_url(self, url: str) -> None:
+        self._api.set_base_url(url)
+        self._online = None
+        self._try_connect()
+
     def _pause_agent(self) -> None:
-        self.run_async(self._api.pause_agent())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(self._api.pause_agent())
 
     def _resume_agent(self) -> None:
-        self.run_async(self._api.resume_agent())
+        with contextlib.suppress(RuntimeError):
+            self.run_async(self._api.resume_agent())
 
     def _exit_application(self) -> None:
         QCoreApplication.instance().quit()
@@ -361,7 +428,7 @@ class CompanionApp(QObject):
     # ---------------------------------------------------------------- status sync
     def _on_status_updated(self, data: dict) -> None:
         self._last_status = data
-        state_str = data.get("state", "idle")
+        state_str = str(data.get("state", "idle"))
         try:
             state = AgentState(state_str)
         except ValueError:
@@ -371,8 +438,8 @@ class CompanionApp(QObject):
         if self._icon:
             self._icon.set_state(state)
 
-            # Handle completion animation
-            if state == AgentState.COMPLETED:
+            # Show the completion check briefly once, not on every poll.
+            if state == AgentState.COMPLETED and self._last_state != AgentState.COMPLETED:
                 if self._completion_timer:
                     self._completion_timer.stop()
                 self._completion_timer = QTimer(self._icon)
@@ -380,14 +447,20 @@ class CompanionApp(QObject):
                 self._completion_timer.setInterval(int(self._settings.completion_display_seconds * 1000))
                 self._completion_timer.timeout.connect(lambda: self._icon.set_state(AgentState.IDLE))
                 self._completion_timer.start()
+        self._last_state = state
 
         # Update panel
         if self._panel:
+            self._panel.set_state_text(state_str)
             task = data.get("current_task")
             if task:
                 self._panel.set_task_text(f"Running: {task['text'][:60]}")
+            elif state == AgentState.AWAITING_APPROVAL:
+                self._panel.set_task_text("Waiting for your approval in the dashboard")
+            elif state == AgentState.IDLE:
+                self._panel.set_task_text("Ready")
             else:
-                self._panel.set_task_text("Idle")
+                self._panel.set_task_text(state.label)
 
         # Update dashboard
         if self._dashboard:
@@ -395,7 +468,10 @@ class CompanionApp(QObject):
 
 
 def main() -> int:
-    # Enable high DPI scaling
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QCoreApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QCoreApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
@@ -403,20 +479,16 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("VOID Companion")
-    app.setApplicationVersion("0.1.0")
+    app.setApplicationVersion(COMPANION_VERSION)
     app.setOrganizationName("VOID")
 
-    # Load settings
     settings = load_companion_settings()
 
-    # Create and initialize companion
     companion = CompanionApp(settings)
     companion.initialize()
 
-    # Run event loop
     ret = app.exec()
 
-    # Cleanup
     companion.shutdown()
     return ret
 
