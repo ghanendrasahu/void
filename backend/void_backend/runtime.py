@@ -16,14 +16,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from .automation import AutomationService
 from .config import VERSION, BackendSettings
 from .executor import ExecutionResult, TaskExecutor
-from .intelligence.errors import ProviderError
+from .intelligence.errors import ErrorKind, ProviderError
 from .intelligence.router import ModelRouter, TaskComplexity, create_router
 from .memory import MemoryStore
 from .models import AgentState, TaskStatus, VoiceStatusOut
 from .permissions import PermissionPolicy
 from .storage import Storage, utc_now
+from .tools import ToolLoop
 
 logger = logging.getLogger("void.runtime")
 
@@ -97,6 +99,7 @@ class AgentRuntime:
         memory: MemoryStore | None = None,
         router_factory: Callable[..., ModelRouter] | None = None,
         secret_store: Any = None,
+        automation: Any = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
@@ -105,6 +108,11 @@ class AgentRuntime:
         self.memory = memory or MemoryStore(storage)
         self._router_factory = router_factory
         self.secret_store = secret_store
+        self.automation = (
+            automation
+            if automation is not None
+            else AutomationService(policy=self.permission_policy, executor=self.executor)
+        )
 
         self.state: AgentState = AgentState.IDLE
         self.paused: bool = False
@@ -605,14 +613,11 @@ class AgentRuntime:
         self._set_state(AgentState.EXECUTING)
         return self._run_executor(task_id, command, approved=approved)
 
-    def _request_approval(self, task_id: str, command: str, category: str, reason: str) -> _Outcome:
+    def _await_approval(self, task_id: str, preview: str, category: str, reason: str) -> bool:
+        """Pause until the user approves or rejects the pending action."""
+        approval = _Approval()
         with self._lock:
-            existing = self._approvals.get(task_id)
-            if existing is not None and existing.decision is not None:
-                approval = existing
-            else:
-                approval = _Approval()
-                self._approvals[task_id] = approval
+            self._approvals[task_id] = approval
         self.storage.update_task(
             task_id,
             status=TaskStatus.AWAITING_APPROVAL,
@@ -626,14 +631,13 @@ class AgentRuntime:
         while not approval.event.wait(timeout=0.1):
             if self._stop_worker.is_set() or self._cancel_current.is_set():
                 break
-        decision = approval.decision
-        note = approval.note
-        if self._stop_worker.is_set():
-            return _Outcome("cancelled")
-        if decision is None or not decision:
-            return _Outcome("cancelled")
-        if note.strip():
-            self.storage.add_step(task_id, "approval", {"note": note.strip()}, status="completed")
+        if self._stop_worker.is_set() or self._cancel_current.is_set():
+            return False
+        if approval.decision is None or not approval.decision:
+            return False
+        note = approval.note.strip()
+        if note and note.lower() != "cancelled":
+            self.storage.add_step(task_id, "approval", {"note": note}, status="completed")
         self.storage.update_task(
             task_id,
             status=TaskStatus.RUNNING,
@@ -641,6 +645,11 @@ class AgentRuntime:
             approval_reason=None,
         )
         self._set_state(AgentState.EXECUTING)
+        return True
+
+    def _request_approval(self, task_id: str, command: str, category: str, reason: str) -> _Outcome:
+        if not self._await_approval(task_id, command, category, reason):
+            return _Outcome("cancelled")
         with self._lock:
             self._cancel_current.clear()
             self._approved_commands.add(task_id)
@@ -684,10 +693,13 @@ class AgentRuntime:
         router = self._model_router
         if router is None:
             return None, None
+        task_id = task["id"]
         context = self.memory.build_context(text)
         system = (
             "You are VOID, an autonomous Windows desktop agent. "
-            "Respond with JSON only: "
+            "Use the provided tools to observe and control the desktop when needed. "
+            "When you are done, reply to the user with a short plain-text answer. "
+            "You may also return JSON only: "
             '{"action": "execute", "command": "..."} to run a desktop command, '
             '{"action": "respond", "response": "..."} to answer, or '
             '{"action": "clarify", "question": "..."} to ask the user.'
@@ -697,33 +709,76 @@ class AgentRuntime:
         prompt = (
             f"User request: {text}\n"
             "Direct commands available: open <app>, open <url>, open <path>, search for <query>, "
-            "open chrome and search for <query>."
+            "open chrome and search for <query>. Prefer a direct command when it fits; "
+            "otherwise use tools (screenshot, ocr, list_windows, focus_window, click, type_text, "
+            "key_press, open_app, open_url, wait) to act, then answer."
         )
-        try:
-            response = self.run_coro(
-                router.chat_completion(
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": prompt},
-                    ],
-                    requires_tools=False,
-                    preferred_model=task.get("model"),
-                    profile=task.get("profile"),
-                    complexity=TaskComplexity.MODERATE,
-                    temperature=0.2,
-                    max_tokens=512,
-                    task_id=task["id"],
-                ),
-                timeout=45.0,
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+
+        async def _run_tool_loop() -> Any:
+            async def _approve(action: str, params: dict[str, Any], category: str, reason: str) -> bool:
+                preview = _tool_preview(action, params)
+                return await asyncio.to_thread(self._await_approval, task_id, preview, category, reason)
+
+            loop = ToolLoop(self.automation, approve=_approve)
+            return await loop.run(
+                router,
+                messages,
+                preferred_model=task.get("model"),
+                profile=task.get("profile"),
+                task_id=task_id,
+                temperature=0.2,
+                max_tokens=768,
             )
+
+        try:
+            result = self.run_coro(_run_tool_loop())
         except ProviderError as exc:
-            return _Outcome("failed", error=f"AI reasoning failed: {exc}"), None
+            if exc.kind is not ErrorKind.NO_MODELS:
+                return _Outcome("failed", error=f"AI reasoning failed: {exc}"), None
+            # No tool-capable model is configured: fall back to JSON-only reasoning.
+            try:
+                response = self.run_coro(
+                    router.chat_completion(
+                        messages=messages,
+                        requires_tools=False,
+                        preferred_model=task.get("model"),
+                        profile=task.get("profile"),
+                        complexity=TaskComplexity.MODERATE,
+                        temperature=0.2,
+                        max_tokens=512,
+                        task_id=task_id,
+                    ),
+                    timeout=45.0,
+                )
+            except ProviderError as inner:
+                return _Outcome("failed", error=f"AI reasoning failed: {inner}"), None
+            except TimeoutError:
+                return _Outcome("failed", error="AI reasoning timed out"), None
+            except Exception as exc:  # noqa: BLE001
+                return _Outcome("failed", error=f"AI reasoning failed: {exc}"), None
+            return self._interpret_ai_content((response.content or "").strip())
         except TimeoutError:
             return _Outcome("failed", error="AI reasoning timed out"), None
         except Exception as exc:  # noqa: BLE001
             return _Outcome("failed", error=f"AI reasoning failed: {exc}"), None
 
-        content = (response.content or "").strip()
+        for entry in result.tool_trace:
+            self.storage.add_step(
+                task_id,
+                "tool",
+                {"tool": entry.get("tool"), "arguments": entry.get("arguments")},
+                status="completed" if entry.get("ok") else "failed",
+                result=str(entry.get("summary") or "")[:500],
+            )
+        if result.cancelled:
+            return _Outcome("cancelled"), None
+        return self._interpret_ai_content((result.content or "").strip())
+
+    def _interpret_ai_content(self, content: str) -> tuple[_Outcome | None, str | None]:
         parsed: dict[str, Any] = {}
         match = _JSON_BLOCK.search(content)
         candidate = match.group(0) if match else content
@@ -743,3 +798,11 @@ class AgentRuntime:
         if content:
             return _Outcome("completed", summary=content[:4000], verified=True), None
         return _Outcome("failed", error="The model returned an empty response"), None
+
+
+def _tool_preview(action: str, params: dict[str, Any]) -> str:
+    if not params:
+        return action
+    with contextlib.suppress(TypeError, ValueError):
+        return f"{action} {json.dumps(params, ensure_ascii=False)}"[:500]
+    return f"{action} {params}"[:500]

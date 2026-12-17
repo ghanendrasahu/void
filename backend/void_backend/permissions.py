@@ -197,6 +197,7 @@ class PermissionPolicy:
             "key_press",
             "focus_window",
             "list_windows",
+            "active_window",
             "screenshot",
             "ocr",
             "open_app",

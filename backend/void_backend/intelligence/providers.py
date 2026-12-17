@@ -538,6 +538,34 @@ class AnthropicProvider(ModelProvider):
                         ],
                     }
                 )
+            elif msg.role == "assistant" and msg.tool_calls:
+                converted = self._convert_content(msg.content)
+                if isinstance(converted, str):
+                    blocks: list[dict[str, Any]] = [{"type": "text", "text": converted}] if converted else []
+                else:
+                    blocks = list(converted)
+                for call in msg.tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    raw_args = fn.get("arguments", {})
+                    tool_input: Any = {}
+                    if isinstance(raw_args, str):
+                        try:
+                            tool_input = json.loads(raw_args) if raw_args.strip() else {}
+                        except json.JSONDecodeError:
+                            tool_input = {}
+                    elif isinstance(raw_args, dict):
+                        tool_input = raw_args
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": str(call.get("id") or ""),
+                            "name": str(fn.get("name") or ""),
+                            "input": tool_input if isinstance(tool_input, dict) else {},
+                        }
+                    )
+                result.append({"role": "assistant", "content": blocks})
             else:
                 result.append({"role": msg.role, "content": self._convert_content(msg.content)})
         system = "\n\n".join(system_parts) if system_parts else None
@@ -782,6 +810,8 @@ class OllamaProvider(ModelProvider):
                     entry["images"] = images
             else:
                 entry["content"] = msg.content
+            if msg.tool_calls:
+                entry["tool_calls"] = msg.tool_calls
             result.append(entry)
         return result
 
@@ -789,12 +819,15 @@ class OllamaProvider(ModelProvider):
         options: dict[str, Any] = {"temperature": request.temperature}
         if request.max_tokens:
             options["num_predict"] = request.max_tokens
-        return {
+        payload: dict[str, Any] = {
             "model": request.model,
             "messages": self._convert_messages(request.messages),
             "stream": stream,
             "options": options,
         }
+        if request.tools:
+            payload["tools"] = request.tools
+        return payload
 
     async def chat_completion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         try:
@@ -825,8 +858,30 @@ class OllamaProvider(ModelProvider):
                     "completion_tokens": data.get("eval_count", 0),
                 }
             )
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            normalized_calls: list[dict[str, Any]] = []
+            for index, call in enumerate(tool_calls):
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                arguments = fn.get("arguments", {})
+                if isinstance(arguments, dict):
+                    arguments = json.dumps(arguments)
+                normalized_calls.append(
+                    {
+                        "id": str(call.get("id") or f"ollama_{index}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(fn.get("name") or ""),
+                            "arguments": str(arguments),
+                        },
+                    }
+                )
+            tool_calls = normalized_calls or None
         return ChatCompletionResponse(
             content=str(message.get("content", "")),
+            tool_calls=tool_calls,
             finish_reason=str(data.get("done_reason") or "stop"),
             usage=usage,
             model=str(data.get("model") or request.model),

@@ -22,7 +22,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "screenshot",
-            "description": "Capture the current screen for visual inspection.",
+            "description": "Capture the current screen and report its size and position.",
+            "parameters": {"type": "object", "properties": {"monitor": {"type": "integer"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ocr",
+            "description": "Read the text visible on the screen using OCR.",
             "parameters": {"type": "object", "properties": {"monitor": {"type": "integer"}}},
         },
     },
@@ -31,6 +39,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "list_windows",
             "description": "List visible top-level windows.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "active_window",
+            "description": "Report the currently focused window.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -49,6 +65,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "mouse_move",
+            "description": "Move the mouse cursor to screen coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "click",
             "description": "Move the mouse and click at screen coordinates.",
             "parameters": {
@@ -60,6 +88,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "clicks": {"type": "integer"},
                 },
                 "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scroll",
+            "description": "Scroll the mouse wheel; positive values scroll up.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "integer"},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                },
+                "required": ["amount"],
             },
         },
     },
@@ -84,6 +128,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"keys": {"type": "array", "items": {"type": "string"}}},
                 "required": ["keys"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Open an installed application by name, e.g. notepad or calculator.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_url",
+            "description": "Open a web URL in the default browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait",
+            "description": "Wait up to 10 seconds for the screen to settle.",
+            "parameters": {
+                "type": "object",
+                "properties": {"seconds": {"type": "number"}},
             },
         },
     },
@@ -120,6 +199,14 @@ class AutomationService:
     @property
     def available(self) -> bool:
         return bool(getattr(self.backend, "available", False))
+
+    def supports(self, action: str) -> bool:
+        """Return True when an action has an implemented handler."""
+        name = (action or "").strip().lower()
+        return bool(name) and callable(getattr(self, f"_do_{name}", None))
+
+    def supported_actions(self) -> list[str]:
+        return sorted(name[4:] for name in dir(self) if name.startswith("_do_"))
 
     def assess(self, action: str, params: dict[str, Any] | None = None):
         return self.policy.assess_tool(action, params or {})
@@ -168,6 +255,37 @@ class AutomationService:
                 "left": region.left,
                 "top": region.top,
             },
+        )
+
+    def _do_ocr(self, params: dict[str, Any]) -> ActionResult:
+        monitor = _as_int(params.get("monitor", 0), "monitor", low=0, high=15)
+        try:
+            from ..vision import ScreenshotInputError, VisionService
+
+            vision = VisionService()
+        except Exception as exc:  # noqa: BLE001 - optional vision extra may be missing
+            raise AutomationError(f"OCR is not available: {exc}") from exc
+        try:
+            result = vision.ocr(monitor=monitor)
+        except ScreenshotInputError as exc:
+            raise ValueError(str(exc)) from exc
+        except RuntimeError as exc:
+            raise AutomationError(str(exc)) from exc
+        finally:
+            vision.close()
+        if not result.get("available"):
+            return ActionResult(
+                False,
+                "ocr",
+                "OCR engine is not installed (pip install 'void-desktop[ocr]').",
+                data={"text": "", "available": False},
+            )
+        text = str(result.get("text", ""))
+        return ActionResult(
+            True,
+            "ocr",
+            f"Extracted {len(text)} characters of text from the screen",
+            data={"text": text[:4000], "available": True, "truncated": len(text) > 4000},
         )
 
     def _do_mouse_move(self, params: dict[str, Any]) -> ActionResult:

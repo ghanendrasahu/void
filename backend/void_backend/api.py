@@ -874,10 +874,7 @@ def register_routes(app: FastAPI) -> None:  # noqa: C901 - route table
     def _automation(request: Request) -> Any:
         service = getattr(request.app.state, "automation", None)
         if service is None:
-            from .automation import AutomationService
-
-            rt = _rt(request)
-            service = AutomationService(policy=rt.permission_policy, executor=rt.executor)
+            service = _rt(request).automation
             request.app.state.automation = service
         return service
 
